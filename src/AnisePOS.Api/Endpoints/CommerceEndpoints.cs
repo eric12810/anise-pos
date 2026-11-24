@@ -449,7 +449,7 @@ public static class CommerceEndpoints
             var address = customer.Addresses.FirstOrDefault(a => !a.IsArchived && a.AddressKey == addressKey);
             if (address is null) { address = new CustomerAddress { Customer = customer, Label = "Address" }; customer.Addresses.Add(address); }
             foreach (var saved in customer.Addresses) saved.IsDefault = false;
-            address.Line1 = line1; address.Line2 = line2; address.Postcode = postcode; address.AddressKey = addressKey;
+            address.Line1 = line1; address.Line2 = line2; address.Postcode = postcode;
             address.UpdatedAtUtc = DateTimeOffset.UtcNow;
             await using var addressTx = await db.Database.BeginTransactionAsync();
             await db.SaveChangesAsync();

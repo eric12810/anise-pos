@@ -26,7 +26,7 @@ The migration performs a stronger duplicate check after collapsing repeated spac
 
 ## Schema and rollback
 
-The script adds nullable normalized phone, last-order time, address last-used time, delivery instructions and order address reference fields; adds archive flags; fills address comparison keys; and creates non-unique phone, unique active-address and unique active-default indexes. It adds an order-to-address foreign key with no cascading delete. The order snapshots are untouched. `CreatedAtUtc` and `UpdatedAtUtc` already exist on both customer tables.
+The script adds nullable normalized phone, last-order time, address last-used time, delivery instructions and order address reference fields; adds archive flags; creates a persisted computed address comparison key; and creates non-unique phone, unique active-address and unique active-default indexes. The key is calculated by SQL Server on every insert or address edit, including writes from the previous application version. It adds an order-to-address foreign key with no cascading delete. The order snapshots are untouched. `CreatedAtUtc` and `UpdatedAtUtc` already exist on both customer tables.
 
 The migration is transactional and conditionally adds columns, indexes and constraints. Review any partial schema from earlier attempts before rerunning. On failure, the transaction rolls back. After commit, restore from the verified staging backup only with explicit approval if a rollback is required; dropping these columns would lose new data. The two address-normalisation functions can remain safely if the transaction rolls back.
 

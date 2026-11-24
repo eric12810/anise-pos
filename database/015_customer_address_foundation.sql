@@ -39,13 +39,10 @@ BEGIN TRY
     IF COL_LENGTH(N'dbo.CustomerAddresses', N'DeliveryInstructions') IS NULL ALTER TABLE dbo.CustomerAddresses ADD DeliveryInstructions nvarchar(500) NULL;
     IF COL_LENGTH(N'dbo.CustomerAddresses', N'LastUsedAtUtc') IS NULL ALTER TABLE dbo.CustomerAddresses ADD LastUsedAtUtc datetimeoffset(0) NULL;
     IF COL_LENGTH(N'dbo.CustomerAddresses', N'IsArchived') IS NULL ALTER TABLE dbo.CustomerAddresses ADD IsArchived bit NOT NULL CONSTRAINT DF_CustomerAddresses_IsArchived DEFAULT 0;
-    IF COL_LENGTH(N'dbo.CustomerAddresses', N'AddressKey') IS NULL ALTER TABLE dbo.CustomerAddresses ADD AddressKey nvarchar(424) NULL;
-    EXEC sys.sp_executesql N'UPDATE dbo.CustomerAddresses SET AddressKey = dbo.CustomerAddressKey(Line1, Line2, City, Postcode) WHERE AddressKey IS NULL';
-    IF EXISTS (SELECT 1 FROM dbo.CustomerAddresses WHERE AddressKey <> dbo.CustomerAddressKey(Line1, Line2, City, Postcode))
-        THROW 51018, 'Existing address key mismatch requires manual review.', 1;
-    ALTER TABLE dbo.CustomerAddresses ALTER COLUMN AddressKey nvarchar(424) NOT NULL;
-    IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_CustomerAddresses_AddressKey' AND parent_object_id = OBJECT_ID(N'dbo.CustomerAddresses'))
-        ALTER TABLE dbo.CustomerAddresses ADD CONSTRAINT CK_CustomerAddresses_AddressKey CHECK (AddressKey = dbo.CustomerAddressKey(Line1, Line2, City, Postcode));
+    IF COL_LENGTH(N'dbo.CustomerAddresses', N'AddressKey') IS NULL
+        ALTER TABLE dbo.CustomerAddresses ADD AddressKey AS dbo.CustomerAddressKey(Line1, Line2, City, Postcode) PERSISTED;
+    IF NOT EXISTS (SELECT 1 FROM sys.computed_columns WHERE object_id = OBJECT_ID(N'dbo.CustomerAddresses') AND name = N'AddressKey' AND is_persisted = 1)
+        THROW 51018, 'AddressKey is not the expected persisted computed column.', 1;
     IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_CustomerAddresses_ActiveDefault' AND parent_object_id = OBJECT_ID(N'dbo.CustomerAddresses'))
         ALTER TABLE dbo.CustomerAddresses ADD CONSTRAINT CK_CustomerAddresses_ActiveDefault CHECK (IsArchived = 0 OR IsDefault = 0);
     IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Customers_NormalizedPhone' AND object_id = OBJECT_ID(N'dbo.Customers'))
