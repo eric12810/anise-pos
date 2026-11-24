@@ -9,6 +9,7 @@ using Microsoft.AspNetCore.Cors.Infrastructure;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Configuration;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Metadata;
 using System.Security.Cryptography;
 using System.Text.Json;
 using WebPush;
@@ -28,19 +29,35 @@ var callerId = Guid.NewGuid();
 if (!CallerEventEndpoints.Authorized(new string('s', 40), new string('s', 40)) ||
     CallerEventEndpoints.Authorized("wrong", new string('s', 40)) ||
     CallerEventEndpoints.Authorized(null, new string('s', 40)) ||
-    CallerEventEndpoints.NormalizePhone("+44 (0)7123 456789") != "07123456789" ||
-    CallerEventEndpoints.NormalizePhone("0044 7123 456789") != "07123456789" ||
-    CallerEventEndpoints.NormalizePhone("07123 456789") != "07123456789" ||
+    CallerEventEndpoints.NormalizePhone("+44 (0)7123 456789") != "+447123456789" ||
+    CallerEventEndpoints.NormalizePhone("0044 7123 456789") != "+447123456789" ||
+    CallerEventEndpoints.NormalizePhone("07123 456789") != "+447123456789" ||
     CallerEventEndpoints.NormalizePhone("+33123456789") != "+33123456789" ||
     CallerEventEndpoints.NormalizePhone("Withheld") is not null ||
-    CallerEventEndpoints.FindCustomer(new[] { new Customer { Phone = "07123456789" }, new Customer { Phone = "02079460123" } }, "07123456789", c => c.Phone)?.Phone != "07123456789" ||
-    CallerEventEndpoints.FindCustomer(new[] { new Customer { Phone = "02079460123" } }, "07123456789", c => c.Phone) is not null ||
+    CallerEventEndpoints.FindCustomer(new[] { new Customer { Phone = "07123456789" }, new Customer { Phone = "02079460123" } }, "+447123456789", c => c.Phone)?.Phone != "07123456789" ||
+    CallerEventEndpoints.FindCustomer(new[] { new Customer { Phone = "07123456789" }, new Customer { Phone = "+447123456789" } }, "+447123456789", c => c.Phone) is not null ||
+    CallerEventEndpoints.FindCustomer(new[] { new Customer { Phone = "02079460123" } }, "+447123456789", c => c.Phone) is not null ||
     !CallerEventEndpoints.Valid(new(callerId, "Withheld", callerNow, "incoming/ringing"), callerNow) ||
     !CallerEventEndpoints.Valid(new(Guid.NewGuid(), "Withheld", callerNow, "incoming/answered", callerId), callerNow) ||
     CallerEventEndpoints.Valid(new(Guid.NewGuid(), "Withheld", callerNow, "incoming/answered"), callerNow) ||
     CallerEventEndpoints.Valid(new(callerId, "07123456789", callerNow.AddMinutes(-3), "incoming/ringing"), callerNow))
     throw new Exception("Caller authentication, telephone or timestamp checks failed.");
 Console.WriteLine("Passed caller event authentication, customer lookup, telephone and timestamp checks.");
+var equivalentUk = new[] { "07700 900123", "07700900123", "+44 7700 900123", "0044 7700 900123", "07700-900123", "(07700) 900123" };
+if (equivalentUk.Any(x => TelephoneNumbers.Normalize(x) != "+447700900123") ||
+    TelephoneNumbers.Normalize("020 7946 0123") != "+442079460123" ||
+    TelephoneNumbers.Normalize("+33 1 23 45 67 89") != "+33123456789" ||
+    TelephoneNumbers.Normalize("07700 900") is not null ||
+    TelephoneNumbers.Normalize("07700abc123") is not null ||
+    TelephoneNumbers.Normalize(null) is not null ||
+    TelephoneNumbers.Normalize(" ") is not null)
+    throw new Exception("Canonical telephone normalisation failed.");
+if (AddressKeys.Create(" Flat  1 ", " High  Street ", " London ", "NW1 8ET") !=
+    AddressKeys.Create("flat 1", "high street", "london", "NW18ET") ||
+    AddressKeys.Create("Flat 2", "High Street", "London", "NW1 8ET") ==
+    AddressKeys.Create("Flat 1", "High Street", "London", "NW1 8ET"))
+    throw new Exception("Address comparison key failed.");
+Console.WriteLine("Passed canonical telephone and address comparison checks.");
 using (var streamPayload = JsonDocument.Parse(CallerEventEndpoints.SerializeStreamNotification(
     new CallerNotification(callerId, callerNow, "07123456789", null, null, callerId, "ringing"))))
 {
@@ -72,6 +89,27 @@ using (var model = new AniseDbContext(new DbContextOptionsBuilder<AniseDbContext
         !columns.Contains("dbo.Refunds.Id"))
         throw new Exception("Production EF schema mapping returned missing or malformed column names.");
     Console.WriteLine($"Passed production EF schema mapping for {columns.Length} columns without SQL access.");
+    var customer = model.Model.FindEntityType(typeof(Customer))!;
+    var address = model.Model.FindEntityType(typeof(CustomerAddress))!;
+    var order = model.Model.FindEntityType(typeof(Order))!;
+    if (!customer.GetIndexes().Any(x => x.Properties.Select(p => p.Name).SequenceEqual([nameof(Customer.NormalizedPhone)]) && !x.IsUnique) ||
+        !address.GetIndexes().Any(x => x.IsUnique && x.GetFilter() == "[IsArchived] = 0" && x.Properties.Select(p => p.Name).SequenceEqual([nameof(CustomerAddress.CustomerId), nameof(CustomerAddress.AddressKey)])) ||
+        !address.GetIndexes().Any(x => x.IsUnique && x.GetFilter() == "[IsDefault] = 1 AND [IsArchived] = 0") ||
+        order.FindProperty(nameof(Order.CustomerAddressId))?.IsNullable != true ||
+        order.GetForeignKeys().First(x => x.Properties.Any(p => p.Name == nameof(Order.CustomerAddressId))).DeleteBehavior != DeleteBehavior.Restrict)
+        throw new Exception("Customer/address model constraints or nullable order relationship failed.");
+    var historical = new Order { CustomerName = "Original", CustomerPhone = "07700 900123", DeliveryAddress = "Flat 1", DeliveryInstructions = "Blue door" };
+    var saved = new CustomerAddress { Line1 = "Flat 1", DeliveryInstructions = "Old door" };
+    historical.CustomerAddress = saved;
+    saved.Line1 = "Flat 2";
+    saved.DeliveryInstructions = "New door";
+    saved.IsArchived = true;
+    if (historical.CustomerName != "Original" || historical.DeliveryAddress != "Flat 1" || historical.DeliveryInstructions != "Blue door")
+        throw new Exception("Order snapshots changed with saved address edits.");
+    var walkIn = new Order { OrderType = OrderType.Collection };
+    if (walkIn.CustomerId is not null || walkIn.CustomerAddressId is not null)
+        throw new Exception("Anonymous walk-in must not need customer records.");
+    Console.WriteLine("Passed customer/address constraints and historical order snapshot checks.");
 }
 
 var day1 = new DateTimeOffset(2026, 11, 12, 0, 0, 0, TimeSpan.Zero);
@@ -167,8 +205,8 @@ Console.WriteLine("Passed website CORS origin, method, header and unsupported-or
 
 
 if (PromoCodes.NormalizePhone("07123 456789") != PromoCodes.NormalizePhone("+44 7123 456789") ||
-    PromoCodes.NormalizePhone("0044 7123 456789") != "07123456789" ||
-    PromoCodes.NormalizePhone("+44 (0)7123 456789") != "07123456789" ||
+    PromoCodes.NormalizePhone("0044 7123 456789") != "+447123456789" ||
+    PromoCodes.NormalizePhone("+44 (0)7123 456789") != "+447123456789" ||
     PromoCodes.NormalizePhone("020 7916 4976") != 
     PromoCodes.NormalizePhone("+44 20 7916 4976"))
     throw new Exception("Promo phone normalization failed.");

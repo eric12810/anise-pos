@@ -18,7 +18,7 @@ public static class CommerceEndpoints
     public static bool ValidSavedCustomerAddress(string? name, string? phone, string? postcode, string? line1, string? line2) =>
         !string.IsNullOrWhiteSpace(name) && name.Trim().Length <= 160 && !name.Any(char.IsControl) &&
         CustomerNameParts(name.Trim()) is var parts && parts.First.Length is >= 1 and <= 80 && (parts.Last?.Length ?? 0) <= 80 &&
-        !string.IsNullOrWhiteSpace(phone) && phone.Trim().Length is >= 7 and <= 30 && phone.Trim().All(c => c is >= '0' and <= '9') &&
+        (string.IsNullOrWhiteSpace(phone) || phone.Trim().Length <= 30 && TelephoneNumbers.Normalize(phone) is not null) &&
         !string.IsNullOrWhiteSpace(postcode) && postcode.Trim().Length is >= 5 and <= 20 && !postcode.Any(char.IsControl) &&
         !string.IsNullOrWhiteSpace(line1) && line1.Trim().Length <= 150 && !line1.Any(char.IsControl) &&
         (line2?.Trim().Length ?? 0) <= 150 && (line2 is null || !line2.Any(char.IsControl));
@@ -427,37 +427,52 @@ public static class CommerceEndpoints
         orders.MapPost("/customer-address", async (SaveCustomerAddressRequest request, AniseDbContext db) =>
         {
             if (!ValidSavedCustomerAddress(request.Name, request.Phone, request.Postcode, request.AddressLine1, request.AddressLine2))
-                return Results.ValidationProblem(new Dictionary<string, string[]> { ["customerAddress"] = ["Enter a name, a 7–30 digit phone number, a postcode and address line 1. Check field lengths."] });
+                return Results.ValidationProblem(new Dictionary<string, string[]> { ["customerAddress"] = ["Enter a name, a valid phone number if supplied, a postcode and address line 1. Check field lengths."] });
             var name = request.Name.Trim();
-            var phone = request.Phone.Trim();
+            var phone = request.Phone?.Trim();
+            var normalizedPhone = TelephoneNumbers.Normalize(phone);
+            var suffix = normalizedPhone is null ? null : normalizedPhone[^7..];
             var postcode = request.Postcode.Trim().ToUpperInvariant();
             var line1 = request.AddressLine1.Trim();
             var line2 = string.IsNullOrWhiteSpace(request.AddressLine2) ? null : request.AddressLine2.Trim();
-            var customer = await db.Customers.Include(c => c.Addresses)
-                .Where(c => c.Phone == phone).OrderBy(c => c.CreatedAtUtc).FirstOrDefaultAsync();
-            if (customer is null) { customer = new Customer { Phone = phone }; db.Customers.Add(customer); }
+            var candidates = normalizedPhone is null ? new List<Customer>() : await db.Customers.Include(c => c.Addresses)
+                .Where(c => !c.IsArchived && (c.NormalizedPhone == normalizedPhone ||
+                    (c.NormalizedPhone == null && c.Phone != null && c.Phone.Replace(" ", "").Replace("-", "").Replace("(", "").Replace(")", "").EndsWith(suffix!))))
+                .Take(100).ToListAsync();
+            var matches = candidates.Where(c => TelephoneNumbers.Normalize(c.Phone) == normalizedPhone).Take(2).ToList();
+            if (matches.Count > 1) return Results.Conflict(new { message = "More than one customer has this phone number. Select a customer before saving an address." });
+            var customer = matches.SingleOrDefault();
+            if (customer is null) { customer = new Customer { Phone = phone, NormalizedPhone = normalizedPhone }; db.Customers.Add(customer); }
             (customer.FirstName, customer.LastName) = CustomerNameParts(name);
             customer.UpdatedAtUtc = DateTimeOffset.UtcNow;
-            var address = customer.Addresses.FirstOrDefault(a =>
-                string.Equals(a.Postcode?.Trim(), postcode, StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(a.Line1.Trim(), line1, StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(a.Line2?.Trim() ?? "", line2 ?? "", StringComparison.OrdinalIgnoreCase));
+            var addressKey = AddressKeys.Create(line1, line2, "", postcode);
+            var address = customer.Addresses.FirstOrDefault(a => !a.IsArchived && a.AddressKey == addressKey);
             if (address is null) { address = new CustomerAddress { Customer = customer, Label = "Address" }; customer.Addresses.Add(address); }
-            foreach (var saved in customer.Addresses) saved.IsDefault = saved == address;
-            address.Line1 = line1; address.Line2 = line2; address.Postcode = postcode;
+            foreach (var saved in customer.Addresses) saved.IsDefault = false;
+            address.Line1 = line1; address.Line2 = line2; address.Postcode = postcode; address.AddressKey = addressKey;
             address.UpdatedAtUtc = DateTimeOffset.UtcNow;
+            await using var addressTx = await db.Database.BeginTransactionAsync();
             await db.SaveChangesAsync();
+            address.IsDefault = true;
+            await db.SaveChangesAsync();
+            await addressTx.CommitAsync();
             return Results.Ok(new { message = "Customer address saved.", customerId = customer.Id, addressId = address.Id });
         });
 
         orders.MapGet("/address-by-phone", async (string phone, AniseDbContext db) =>
         {
-            var compactPhone = phone.Trim().Replace(" ", "").Replace("-", "").Replace("(", "").Replace(")", "");
-            if (compactPhone.Length < 7) return Results.NotFound();
-            var customer = await db.Customers.AsNoTracking().Include(c => c.Addresses)
-                .Where(c => c.Phone != null && c.Phone.Replace(" ", "").Replace("-", "").Replace("(", "").Replace(")", "") == compactPhone)
-                .OrderByDescending(c => c.UpdatedAtUtc ?? c.CreatedAtUtc).FirstOrDefaultAsync();
-            var savedAddress = customer?.Addresses.Where(a => !string.IsNullOrWhiteSpace(a.Line1) && !string.IsNullOrWhiteSpace(a.Postcode))
+            var normalizedPhone = TelephoneNumbers.Normalize(phone);
+            if (normalizedPhone is null) return Results.NotFound();
+            var lookupSuffix = normalizedPhone[^7..];
+            var compactPhone = new string(phone.Where(char.IsAsciiDigit).ToArray());
+            var candidates = await db.Customers.AsNoTracking().Include(c => c.Addresses)
+                .Where(c => !c.IsArchived && (c.NormalizedPhone == normalizedPhone ||
+                    (c.NormalizedPhone == null && c.Phone != null && c.Phone.Replace(" ", "").Replace("-", "").Replace("(", "").Replace(")", "").EndsWith(lookupSuffix))))
+                .OrderByDescending(c => c.UpdatedAtUtc ?? c.CreatedAtUtc).Take(100).ToListAsync();
+            var matchingCustomers = candidates.Where(c => TelephoneNumbers.Normalize(c.Phone) == normalizedPhone).Take(2).ToList();
+            if (matchingCustomers.Count > 1) return Results.Conflict(new { message = "More than one customer has this phone number." });
+            var customer = matchingCustomers.SingleOrDefault();
+            var savedAddress = customer?.Addresses.Where(a => !a.IsArchived && !string.IsNullOrWhiteSpace(a.Line1) && !string.IsNullOrWhiteSpace(a.Postcode))
                 .OrderByDescending(a => a.IsDefault).ThenByDescending(a => a.CreatedAtUtc).FirstOrDefault();
             if (savedAddress is not null)
                 return Results.Ok(new { customerName = string.Join(" ", new[] { customer!.FirstName, customer.LastName }.Where(part => !string.IsNullOrWhiteSpace(part))),
