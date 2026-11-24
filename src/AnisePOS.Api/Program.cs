@@ -31,13 +31,20 @@ builder.Services.AddHttpClient();
 builder.Services.AddSingleton<GoogleRouteDiagnosticState>();
 builder.Services.AddSingleton<GoogleMailTokenStore>();
 builder.Services.AddSingleton<GmailConfirmationSender>();
-builder.Services.AddHostedService<WebsiteConfirmationWorker>();
-builder.Services.AddHostedService<WebsiteStripeReconciliationWorker>();
+// Local development often uses a restored database. Keep background deliveries
+// and cleanup from acting on copied pending records during endpoint testing.
+if (!builder.Environment.IsDevelopment())
+{
+    builder.Services.AddHostedService<WebsiteConfirmationWorker>();
+    builder.Services.AddHostedService<WebsiteStripeReconciliationWorker>();
+}
 builder.Services.AddSingleton<PushKeyStore>();
-builder.Services.AddHostedService<StaffPushWorker>();
+if (!builder.Environment.IsDevelopment())
+    builder.Services.AddHostedService<StaffPushWorker>();
 builder.Services.AddSingleton<ReceiptPrinter>();
 builder.Services.AddSingleton<CallerEventStore>();
-builder.Services.AddHostedService<CallerEventCleanupWorker>();
+if (!builder.Environment.IsDevelopment())
+    builder.Services.AddHostedService<CallerEventCleanupWorker>();
 builder.Services.AddRateLimiter(options => options.AddPolicy("caller-events", context =>
     RateLimitPartition.GetFixedWindowLimiter(context.Connection.RemoteIpAddress?.ToString() ?? "unknown", _ =>
         new FixedWindowRateLimiterOptions { PermitLimit = 30, Window = TimeSpan.FromMinutes(1), QueueLimit = 0, AutoReplenishment = true })));
