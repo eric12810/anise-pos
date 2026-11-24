@@ -2,6 +2,20 @@
 
 Apply `015_customer_address_foundation.sql` after migrations 001–014 and after verifying the active staging database identity and a restorable staging backup. This phase does not run the script against a hosted database. The script uses SQL Server 2019 syntax and `GO` batch separators; use a SQL client that understands them. Stop POS writes during application and schema cutover. Do not run the new API model against a database lacking this migration.
 
+If an earlier attempt reported `Invalid column name 'IsArchived'` or `Invalid column name 'NormalizedPhone'`, SQL Server compiled statements referencing those columns before the `ALTER TABLE` statements ran. The revised script compiles those statements after the columns are added. The helper functions may have been created before that failed batch; the revised script reuses them. Check the target database and column state before rerunning:
+
+```sql
+SELECT DB_NAME() AS DatabaseName, @@SERVERNAME AS ServerName, @@TRANCOUNT AS OpenTransactions;
+SELECT t.name AS TableName, c.name AS ColumnName
+FROM sys.tables AS t JOIN sys.columns AS c ON c.object_id = t.object_id
+WHERE (t.name = N'Customers' AND c.name IN (N'NormalizedPhone', N'LastOrderAtUtc', N'IsArchived'))
+   OR (t.name = N'CustomerAddresses' AND c.name IN (N'DeliveryInstructions', N'LastUsedAtUtc', N'IsArchived', N'AddressKey'))
+   OR (t.name = N'Orders' AND c.name IN (N'CustomerAddressId', N'DeliveryInstructions'))
+ORDER BY t.name, c.name;
+```
+
+If any new columns exist, review the partial state and backup before rerunning; do not assume the earlier transaction rolled back. Do not run the migration against production without separate explicit authorisation.
+
 ## Pre-migration checks (read only)
 
 ```sql
