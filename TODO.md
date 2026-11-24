@@ -116,7 +116,8 @@ _No website-only tasks recorded yet. Add them here as they arise._
 
 - [x] Phase 2 source foundation on `feature/customer-address-management`: optional canonical customer phone, address comparison key, archive metadata, active-address/default constraints, nullable order address reference and independent delivery-instructions snapshot.
 - [ ] Apply migration 015 only after verified staging identity, backup, conflict review and local SQL Server validation; then test POS and website integration on staging.
-- [ ] Phase 3: explicit customer selection and address management, authenticated shared-number resolution, address instructions, and safe order association. Keep historical snapshots independent.
+- [x] Phase 3 automatic POS association on `feature/customer-address-management`: server-side customer and address matching, transactional order association, manual Save address reuse, and latest-address lookup. Verified with synthetic POS orders and record-level checks in isolated `testingrestoredb` on 24 November 2026; staging integration and migration 015 remain separate release work.
+- [ ] Phase 4: explicit customer selection for shared numbers, multiple-address selection, and dedicated customer management. Keep historical order snapshots independent.
 
 - [ ] **Improve customer/address storage and local postcode lookup after POS and website launch**
   - Review existing customer and address tables; prefer dedicated tables within each environment's existing SQL Server database unless a separate database is genuinely necessary.

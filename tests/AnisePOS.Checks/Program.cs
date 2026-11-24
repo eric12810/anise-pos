@@ -114,6 +114,7 @@ using (var model = new AniseDbContext(new DbContextOptionsBuilder<AniseDbContext
 
 var day1 = new DateTimeOffset(2026, 11, 12, 0, 0, 0, TimeSpan.Zero);
 if (!CommerceEndpoints.ValidSavedCustomerAddress("Jane Smith", "07123456789", "NW1 8ET", "10 High Street", "Flat 2") ||
+    CommerceEndpoints.ValidSavedCustomerAddress("Jane Smith", "", "NW1 8ET", "10 High Street", null) ||
     CommerceEndpoints.ValidSavedCustomerAddress("", "07123456789", "NW1 8ET", "10 High Street", null) ||
     CommerceEndpoints.ValidSavedCustomerAddress("Jane Smith", "123", "NW1 8ET", "10 High Street", null) ||
     CommerceEndpoints.ValidSavedCustomerAddress("Jane Smith", "07123abc789", "NW1 8ET", "10 High Street", null) ||
@@ -122,6 +123,14 @@ if (!CommerceEndpoints.ValidSavedCustomerAddress("Jane Smith", "07123456789", "N
     CommerceEndpoints.ValidSavedCustomerAddress(new string('A', 81), "07123456789", "NW1 8ET", "10 High Street", null))
     throw new Exception("Saved customer address validation checks failed.");
 Console.WriteLine("Passed saved customer address validation checks.");
+if (!CustomerManagement.TryParseAddress("nw1 8et\nFlat 1\nHigh Street", out var parsed) ||
+    parsed.Postcode != "NW1 8ET" || parsed.Line1 != "Flat 1" || parsed.Line2 != "High Street" ||
+    !CustomerManagement.TryParseAddress("NW1 8ET\nFlat 2\nHigh Street", out var otherFlat) ||
+    AddressKeys.Create(parsed.Line1, parsed.Line2, "", parsed.Postcode) == AddressKeys.Create(otherFlat.Line1, otherFlat.Line2, "", otherFlat.Postcode) ||
+    CustomerManagement.TryParseAddress("bad\nFlat 1\nHigh Street", out _) ||
+    CustomerManagement.TryParseAddress("NW1 8ET\n", out _))
+    throw new Exception("Automatic address comparison checks failed.");
+Console.WriteLine("Passed automatic address comparison checks.");
 var day2 = day1.AddDays(1);
 var confirmedPayment = ReportEndpoints.IsConfirmedPayment.Compile();
 if (confirmedPayment(new Payment { Status = PaymentStatus.Pending, PaidAtUtc = day1, Amount = 99m }) ||
