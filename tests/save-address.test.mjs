@@ -16,13 +16,13 @@ function setup(ok=true){
   const elements={
     '#save-address':{disabled:false},'#save-address-status':{className:'field-status',textContent:''},
     '#customer-name':{value:'Jane Smith'},'#customer-phone':{value:'07123456789'},
-    '#delivery-address':{value:'10 High Street'},'#delivery-address-2':{value:'Flat 2'},
+    '#delivery-address':{value:'10 High Street'},'#delivery-address-2':{value:'Flat 2'},'#delivery-instructions':{value:''},
   };
   const calls=[];
   const state={cart:[{name:'Tofu'}],deliveryAddress:{postcode:'NW1 8ET'}};
-  const context={state,savingAddress:false,placingOrder:false,printingDraft:false,postcodeSearch:{value:'NW1 8ET'},
+  const context={state,savingAddress:false,placingOrder:false,printingDraft:false,selectedCustomerId:null,postcodeSearch:{value:'NW1 8ET'},lookupCustomer:async()=>{},
     document:{querySelector:selector=>elements[selector]},AbortSignal:{timeout:()=>undefined},
-    fetch:async(url,options)=>{calls.push({url,options});return {ok}},
+    fetch:async(url,options)=>{calls.push({url,options});return {ok,json:async()=>({customerId:'customer',addressId:'address'})}},
   };
   vm.createContext(context);vm.runInContext(source,context);
   return {context,state,elements,calls};
@@ -35,7 +35,7 @@ test('Save address posts only customer details and keeps the cart',async()=>{
   assert.equal(calls.length,1);
   assert.equal(calls[0].url,'/api/orders/customer-address');
   assert.equal(calls[0].options.method,'POST');
-  assert.deepEqual(JSON.parse(calls[0].options.body),{name:'Jane Smith',phone:'07123456789',postcode:'NW1 8ET',addressLine1:'10 High Street',addressLine2:'Flat 2'});
+  assert.deepEqual(JSON.parse(calls[0].options.body),{name:'Jane Smith',phone:'07123456789',postcode:'NW1 8ET',addressLine1:'10 High Street',addressLine2:'Flat 2',customerId:null,deliveryInstructions:''});
   assert.equal(state.cart.length,1);
   assert.equal(elements['#save-address'].disabled,false);
   assert.equal(context.savingAddress,false);

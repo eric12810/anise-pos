@@ -11,7 +11,7 @@ public sealed record CustomerAssociation(CustomerMatch Match, Customer? Customer
 public sealed class CustomerManagement(AniseDbContext db)
 {
     public async Task<CustomerAssociation> AssociateAsync(string? phone, string? name, string? deliveryAddress,
-        bool isDelivery, bool isOrder, CancellationToken ct = default)
+        bool isDelivery, bool isOrder, Guid? selectedCustomerId = null, CancellationToken ct = default)
     {
         var normalized = TelephoneNumbers.Normalize(phone);
         if (normalized is null) return new(CustomerMatch.InvalidPhone, null, null);
@@ -21,10 +21,12 @@ public sealed class CustomerManagement(AniseDbContext db)
             .Where(c => !c.IsArchived && (c.NormalizedPhone == normalized ||
                 (c.NormalizedPhone == null && c.Phone != null && c.Phone.Replace(" ", "").Replace("-", "").Replace("(", "").Replace(")", "").EndsWith(suffix))))
             .ToListAsync(ct);
-        var matches = candidates.Where(c => TelephoneNumbers.Normalize(c.Phone) == normalized || c.NormalizedPhone == normalized).Take(2).ToList();
-        if (matches.Count > 1) return new(CustomerMatch.Ambiguous, null, null);
+        var matches = candidates.Where(c => TelephoneNumbers.Normalize(c.Phone) == normalized || c.NormalizedPhone == normalized).ToList();
+        if (selectedCustomerId.HasValue && matches.All(c => c.Id != selectedCustomerId.Value))
+            return new(CustomerMatch.InvalidPhone, null, null);
+        if (matches.Count > 1 && !selectedCustomerId.HasValue) return new(CustomerMatch.Ambiguous, null, null);
         var now = DateTimeOffset.UtcNow;
-        var customer = matches.SingleOrDefault();
+        var customer = selectedCustomerId.HasValue ? matches.Single(c => c.Id == selectedCustomerId.Value) : matches.SingleOrDefault();
         var match = customer is null ? CustomerMatch.Created : CustomerMatch.Matched;
         if (customer is null)
         {

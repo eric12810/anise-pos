@@ -16,7 +16,7 @@ assert.ok(paymentStart>0&&paymentEnd>paymentStart);
 const source=pos.slice(paymentStart,paymentEnd)+pos.slice(start,end);
 
 function setup(confirmed=true,widgetReplaced=false){
-  const ids=['customer-name','customer-phone','delivery-address','delivery-address-2','manual-postcode','notes','custom-fee','custom-fee-description','delivery-fee','delivery-fee-override','delivery-fields','address-select','address-results','phone-lookup-status','address-lookup-status','places-status','delivery-fee-status','route-summary','copy-status','save-address-status','notice'];
+  const ids=['customer-name','customer-phone','delivery-address','delivery-address-2','delivery-instructions','manual-postcode','notes','custom-fee','custom-fee-description','delivery-fee','delivery-fee-override','delivery-fields','address-select','address-results','phone-lookup-status','address-lookup-status','places-status','delivery-fee-status','route-summary','copy-status','save-address-status','notice'];
   const elements=Object.fromEntries(ids.map(id=>[id,{value:'',checked:false,hidden:false,textContent:'',className:'',innerHTML:'',_addresses:[1]}]));
   Object.assign(elements['customer-name'],{value:'Customer'});
   elements['manual-postcode'].value='AB1 2CD';
@@ -35,7 +35,7 @@ function setup(confirmed=true,widgetReplaced=false){
     window:{confirm:()=>{calls.confirm++;return confirmed}},clearTimeout:()=>{},
     createPaymentDropdown:()=>dropdown,
     setPostcodeSearchValue:value=>calls.postcode.push(value),invalidateDeliveryQuote:()=>calls.quotes++,
-    updateEstimateOptions:()=>calls.estimate++,renderCart:()=>calls.render++,fetch:()=>{calls.fetch++;throw Error('Unexpected request')}
+    clearSavedSelection:()=>{},updateEstimateOptions:()=>calls.estimate++,renderCart:()=>calls.render++,fetch:()=>{calls.fetch++;throw Error('Unexpected request')}
   };
   vm.createContext(context);vm.runInContext(source,context);
   return {context,state,elements,typeButtons,paymentButtons,dropdown,calls};
