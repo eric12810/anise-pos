@@ -29,6 +29,7 @@ builder.Services.AddCors(WebsiteCors.Configure);
 builder.Services.AddProblemDetails();
 builder.Services.AddHttpClient();
 builder.Services.AddSingleton<GoogleRouteDiagnosticState>();
+builder.Services.AddSingleton<AnisePOS.Api.Domain.PostcodeDirectoryMetrics>();
 builder.Services.AddSingleton<GoogleMailTokenStore>();
 builder.Services.AddSingleton<GmailConfirmationSender>();
 // Local development often uses a restored database. Keep background deliveries
@@ -267,6 +268,7 @@ app.MapCallerEventEndpoints();
 
 app.MapReportEndpoints();
 app.MapCustomerEndpoints();
+app.MapPostcodeDirectoryEndpoints();
 app.MapAdminEndpoints();
 app.MapPromotionEndpoints();
 app.MapStaffAuthEndpoints();

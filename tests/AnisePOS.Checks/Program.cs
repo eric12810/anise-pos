@@ -133,6 +133,23 @@ if (!CustomerManagement.TryParseAddress("nw1 8et\nFlat 1\nHigh Street", out var 
     CustomerManagement.TryParseAddress("NW1 8ET\n", out _))
     throw new Exception("Automatic address comparison checks failed.");
 Console.WriteLine("Passed automatic address comparison checks.");
+if (new[] { "NW1 7AA", "nw1 7aa", "NW17AA", " NW1 7AA " }.Any(x => PostcodeDirectory.FormatPostcode(x) != "NW1 7AA") ||
+    PostcodeDirectory.FormatPostcode("NW1") is not null || PostcodeDirectory.FormatPostcode("NW1 7A!") is not null ||
+    PostcodeDirectory.NormalizeStreet("  High   Street ")?.Key != PostcodeDirectory.NormalizeStreet("high street")?.Key ||
+    PostcodeDirectory.NormalizeStreet("High St.")?.Key == PostcodeDirectory.NormalizeStreet("High Street")?.Key ||
+    PostcodeDirectory.NormalizeStreet("Flat 2") is not null ||
+    !PostcodeDirectory.TryCandidate("nw1 7aa\nFlat 2\nHigh Street", out var directoryCandidate) ||
+    directoryCandidate.Postcode != "NW1 7AA" || directoryCandidate.Street != "High Street" ||
+    !PostcodeDirectory.TryCandidate("Flat 2, High Street, NW1 7AA", out var websiteCandidate) ||
+    websiteCandidate.Key != directoryCandidate.Key ||
+    PostcodeDirectory.TryCandidate("NW1 7AA\nFlat 2", out _) ||
+    AddressProvenance.CanLearn(AddressProvenance.GooglePlaces) ||
+    AddressProvenance.CanLearn(AddressProvenance.LocalSuggestion) ||
+    AddressProvenance.CanLearn(AddressProvenance.Unknown) ||
+    !AddressProvenance.CanLearn(AddressProvenance.TelephoneManual) ||
+    !AddressProvenance.CanLearn(AddressProvenance.WebsiteManual))
+    throw new Exception("Postcode directory normalisation and provenance checks failed.");
+Console.WriteLine("Passed postcode directory normalisation and provenance checks.");
 var day2 = day1.AddDays(1);
 var confirmedPayment = ReportEndpoints.IsConfirmedPayment.Compile();
 if (confirmedPayment(new Payment { Status = PaymentStatus.Pending, PaidAtUtc = day1, Amount = 99m }) ||

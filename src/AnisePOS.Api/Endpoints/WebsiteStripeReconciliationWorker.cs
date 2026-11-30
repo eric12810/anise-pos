@@ -57,7 +57,7 @@ public sealed class WebsiteStripeReconciliationWorker(IServiceScopeFactory scope
                         if (claimed != 1) continue;
                     }
                     var result = await WebsiteStripeWebhook.FulfilPaidSessionAsync(paid!, db,
-                        logger, ct);
+                        logger, ct, scopes, config);
                     if (result is not Microsoft.AspNetCore.Http.HttpResults.Ok)
                     {
                         await RecordAlert(db, checkout.Id, "Paid Stripe session could not create an order", ct);

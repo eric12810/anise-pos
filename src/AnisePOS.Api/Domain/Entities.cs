@@ -101,6 +101,28 @@ public sealed class CustomerAddress : Entity
     public ICollection<Order> Orders { get; set; } = new List<Order>();
 }
 
+public sealed class PostcodeStreet : Entity
+{
+    public string Postcode { get; set; } = string.Empty;
+    public string NormalizedPostcode { get; set; } = string.Empty;
+    public string StreetName { get; set; } = string.Empty;
+    public string NormalizedStreetName { get; set; } = string.Empty;
+    public string DataSource { get; set; } = string.Empty;
+    public int ConfirmationCount { get; set; } = 1;
+    public DateTimeOffset FirstConfirmedAtUtc { get; set; }
+    public DateTimeOffset LastConfirmedAtUtc { get; set; }
+    public bool IsSuppressed { get; set; }
+}
+
+public sealed class PostcodeStreetAudit : Entity
+{
+    public Guid PostcodeStreetId { get; set; }
+    public string Action { get; set; } = string.Empty;
+    public string StaffId { get; set; } = string.Empty;
+    public string? PreviousValue { get; set; }
+    public string? NewValue { get; set; }
+}
+
 public enum OrderType { Collection, Delivery }
 public enum OrderStatus { Draft, Placed, Accepted, Preparing, Ready, Completed, Cancelled, Refunded }
 public enum PaymentMethod { Cash, Card, Online, GiftCard, Other, SumUp, Stripe }
@@ -130,6 +152,7 @@ public sealed class Order : Entity
     public string? CustomerPhone { get; set; }
     public string? Notes { get; set; }
     public string? DeliveryAddress { get; set; }
+    public string? AddressProvenance { get; set; }
     public string? DeliveryInstructions { get; set; }
     public DateTimeOffset? EstimatedAtUtc { get; set; }
     public decimal Subtotal { get; set; }

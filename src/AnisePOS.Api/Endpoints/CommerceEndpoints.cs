@@ -368,7 +368,8 @@ public static class CommerceEndpoints
             return Results.Ok(new OrderHistoryResponse(items, page, pageSize, totalCount));
         });
 
-        orders.MapPost("", async (CreateOrderRequest request, AniseDbContext db, ClaimsPrincipal staff) =>
+        orders.MapPost("", async (CreateOrderRequest request, AniseDbContext db, ClaimsPrincipal staff,
+            IServiceScopeFactory scopes, IConfiguration config, ILoggerFactory loggerFactory) =>
         {
             if (request.Lines.Count == 0 || request.Lines.Any(line => line.Quantity < 1))
                 return Results.ValidationProblem(new Dictionary<string, string[]> { ["lines"] = ["An order needs at least one line with a positive quantity."] });
@@ -388,7 +389,8 @@ public static class CommerceEndpoints
                 .Where(variant => variantIds.Contains(variant.Id) && variant.IsAvailable && variant.Product.IsAvailable && variant.Product.Categories.Any(category => category.IsAvailable)).ToDictionaryAsync(variant => variant.Id);
             if (variants.Count != variantIds.Count) return Results.ValidationProblem(new Dictionary<string, string[]> { ["lines"] = ["One or more selected variants are unavailable."] });
 
-            var order = new Order { OrderType = request.OrderType, CustomerName = request.CustomerName?.Trim(), CustomerPhone = request.CustomerPhone?.Trim(), Notes = request.Notes?.Trim(), DeliveryAddress = request.DeliveryAddress?.Trim() };
+            var order = new Order { OrderType = request.OrderType, CustomerName = request.CustomerName?.Trim(), CustomerPhone = request.CustomerPhone?.Trim(), Notes = request.Notes?.Trim(), DeliveryAddress = request.DeliveryAddress?.Trim(),
+                AddressProvenance = request.OrderType == OrderType.Delivery ? request.CustomerAddressId.HasValue ? AddressProvenance.SavedAddress : AddressProvenance.ForPos(request.AddressProvenance) : null };
             if (request.EstimatedMinutes is int estimate) order.EstimatedAtUtc = DateTimeOffset.UtcNow.AddMinutes(estimate);
             foreach (var requestLine in request.Lines)
             {
@@ -453,6 +455,8 @@ public static class CommerceEndpoints
             db.Orders.Add(order);
             if (!await OrderNumbers.SaveNewOrderAsync(db, order)) return Results.Problem("Could not allocate an order number. Please try again.", statusCode: 503);
             await tx.CommitAsync();
+            await PostcodeDirectory.LearnAfterOrderAsync(scopes, order.DeliveryAddress, order.AddressProvenance,
+                config, loggerFactory.CreateLogger("PostcodeDirectory"));
             return Results.Created($"/api/orders/{order.OrderNumber}", new CreateOrderResponse(order.OrderNumber, order.Status, order.Total));
         });
 
@@ -690,7 +694,7 @@ public sealed record UpdateProductRequest(Guid CategoryId, string Name, string? 
 public sealed record UpdateVariantRequest(string Name, decimal Price, bool IsAvailable);
 public sealed record UpdateModifierGroupRequest(string Name, int MinimumSelections, int MaximumSelections);
 public sealed record UpdateModifierRequest(string Name, decimal PriceAdjustment, bool IsAvailable);
-public sealed record CreateOrderRequest(Guid? CustomerId, OrderType OrderType, PaymentMethod PaymentMethod, string? CustomerName, string? CustomerPhone, string? Notes, string? DeliveryAddress, decimal DeliveryFee, string? CustomFeeDescription, decimal CustomFee, string? Source, List<CreateOrderLineRequest> Lines, int? EstimatedMinutes = null, Guid? CustomerAddressId = null, string? DeliveryInstructions = null);
+public sealed record CreateOrderRequest(Guid? CustomerId, OrderType OrderType, PaymentMethod PaymentMethod, string? CustomerName, string? CustomerPhone, string? Notes, string? DeliveryAddress, decimal DeliveryFee, string? CustomFeeDescription, decimal CustomFee, string? Source, List<CreateOrderLineRequest> Lines, int? EstimatedMinutes = null, Guid? CustomerAddressId = null, string? DeliveryInstructions = null, string? AddressProvenance = null);
 public sealed record SaveCustomerAddressRequest(string Name, string Phone, string Postcode, string AddressLine1, string? AddressLine2, Guid? CustomerId = null, string? DeliveryInstructions = null);
 public sealed record CreateOrderLineRequest(Guid VariantId, int Quantity, List<Guid> ModifierIds, string? Notes = null);
 public sealed record MenuCategoryResponse(Guid Id, string Name, string Slug, List<MenuProductResponse> Products);
