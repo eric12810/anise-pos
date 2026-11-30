@@ -94,6 +94,12 @@ public static class WebsiteStripeWebhook
                     CustomerName = snapshot.CustomerName, CustomerPhone = snapshot.CustomerPhone,
                     DeliveryAddress = snapshot.DeliveryAddress, Notes = snapshot.Notes, Subtotal = snapshot.Subtotal,
                     DeliveryFee = snapshot.DeliveryFee, DiscountTotal = snapshot.DiscountTotal, Total = snapshot.Total };
+                var association = await new CustomerManagement(db).AssociateAsync(snapshot.CustomerPhone, snapshot.CustomerName,
+                    snapshot.OrderType == OrderType.Delivery && snapshot.Postcode is not null && snapshot.AddressLine1 is not null
+                        ? string.Join('\n', new[] { snapshot.Postcode, snapshot.AddressLine1, snapshot.AddressLine2 }.Where(x => !string.IsNullOrWhiteSpace(x))) : null,
+                    snapshot.OrderType == OrderType.Delivery, true, ct: ct, websiteGuest: true, email: snapshot.CustomerEmail);
+                order.Customer = association.Customer;
+                order.CustomerAddress = association.Address;
                 foreach (var line in snapshot.Lines)
                 {
                     order.Lines.Add(new OrderLine { ProductId = line.ProductId, ProductVariantId = line.ProductVariantId,
@@ -118,7 +124,8 @@ public static class WebsiteStripeWebhook
     }
 
     private sealed record CheckoutSnapshot(OrderType OrderType, string? CustomerName, string? CustomerPhone,
-        string? DeliveryAddress, decimal Subtotal, decimal DeliveryFee, decimal Total, List<SnapshotLine> Lines, string? Notes = null, string? ProtectedConfirmation = null, decimal DiscountTotal = 0, string? PromoCode = null, bool RecordPromoRedemption = false);
+        string? DeliveryAddress, decimal Subtotal, decimal DeliveryFee, decimal Total, List<SnapshotLine> Lines, string? Notes = null, string? ProtectedConfirmation = null, decimal DiscountTotal = 0, string? PromoCode = null, bool RecordPromoRedemption = false,
+        string? CustomerEmail = null, string? AddressLine1 = null, string? AddressLine2 = null, string? Postcode = null);
     private sealed record SnapshotLine(Guid? ProductId, Guid? ProductVariantId, string ProductName, string VariantName,
         decimal UnitPrice, int Quantity, decimal LineTotal, string? Notes, List<SnapshotModifier> Modifiers);
     private sealed record SnapshotModifier(Guid? ModifierId, string ModifierName, decimal PriceAdjustment);

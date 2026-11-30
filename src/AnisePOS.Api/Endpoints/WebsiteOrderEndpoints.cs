@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.AspNetCore.DataProtection;
 using AnisePOS.Api.Email;
 using System.Net.Http.Json;
+using System.Data;
 
 namespace AnisePOS.Api.Endpoints;
 
@@ -243,6 +244,7 @@ public static class WebsiteOrderEndpoints
             }
             var snapshot = System.Text.Json.JsonSerializer.Serialize(new {
                 protectedConfirmation, promoCode = request.PromoCode?.Trim().ToUpperInvariant(), recordPromoRedemption = offer.CodeApplied && offer.RecordCode, order.OrderType, order.CustomerName, order.CustomerPhone, order.DeliveryAddress,
+                customerEmail = request.Email?.Trim(), addressLine1 = request.AddressLine1?.Trim(), addressLine2 = request.AddressLine2?.Trim(), postcode = request.Postcode?.Trim(),
                 order.Subtotal, order.DeliveryFee, order.DiscountTotal, order.Total, order.Notes,
                 lines = order.Lines.Select(l => new { l.ProductId, l.ProductVariantId, l.ProductName, l.VariantName,
                     l.UnitPrice, l.Quantity, l.LineTotal, l.Notes,
@@ -391,9 +393,20 @@ public static class WebsiteOrderEndpoints
                 db.WebsiteConfirmations.Add(new WebsiteConfirmation { Order = order,
                     ProtectedPayload = protection.CreateProtector("Anise.WebsiteConfirmation.v1").Protect(System.Text.Json.JsonSerializer.Serialize(payload)) });
             }
-            try { if (!await OrderNumbers.SaveNewOrderAsync(db, order, ct)) return Results.Problem("Could not allocate an order number. Please retry.", statusCode: 503); }
+            await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+            var association = await new CustomerManagement(db).AssociateAsync(request.Phone, request.Name,
+                request.OrderType == OrderType.Delivery ? string.Join('\n', new[] { request.Postcode?.Trim(), request.AddressLine1?.Trim(), request.AddressLine2?.Trim() }.Where(x => !string.IsNullOrWhiteSpace(x))) : null,
+                request.OrderType == OrderType.Delivery, true, ct: ct, websiteGuest: true, email: request.Email);
+            order.Customer = association.Customer;
+            order.CustomerAddress = association.Address;
+            try
+            {
+                if (!await OrderNumbers.SaveNewOrderAsync(db, order, ct)) return Results.Problem("Could not allocate an order number. Please retry.", statusCode: 503);
+                await transaction.CommitAsync(ct);
+            }
             catch (DbUpdateException)
             {
+                await transaction.RollbackAsync(ct);
                 var duplicate = await db.Payments.AsNoTracking().Where(p => p.Provider == "WebsiteCash" && p.ProviderReference == reference)
                     .Select(p => new { p.Order.OrderNumber, p.Order.Total }).SingleOrDefaultAsync(ct);
                 if (duplicate is not null) return Results.Ok(duplicate);

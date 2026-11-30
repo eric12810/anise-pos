@@ -11,7 +11,8 @@ public sealed record CustomerAssociation(CustomerMatch Match, Customer? Customer
 public sealed class CustomerManagement(AniseDbContext db)
 {
     public async Task<CustomerAssociation> AssociateAsync(string? phone, string? name, string? deliveryAddress,
-        bool isDelivery, bool isOrder, Guid? selectedCustomerId = null, CancellationToken ct = default)
+        bool isDelivery, bool isOrder, Guid? selectedCustomerId = null, CancellationToken ct = default,
+        bool websiteGuest = false, string? email = null)
     {
         var normalized = TelephoneNumbers.Normalize(phone);
         if (normalized is null) return new(CustomerMatch.InvalidPhone, null, null);
@@ -22,6 +23,31 @@ public sealed class CustomerManagement(AniseDbContext db)
                 (c.NormalizedPhone == null && c.Phone != null && c.Phone.Replace(" ", "").Replace("-", "").Replace("(", "").Replace(")", "").EndsWith(suffix))))
             .ToListAsync(ct);
         var matches = candidates.Where(c => TelephoneNumbers.Normalize(c.Phone) == normalized || c.NormalizedPhone == normalized).ToList();
+        if (websiteGuest)
+        {
+            // A public phone number is a search hint, never proof of identity. Do not
+            // create another profile when the phone already belongs to an uncertain person.
+            var submittedName = AddressKeys.Part(name);
+            var submittedEmail = email?.Trim();
+            if (submittedName.Length == 0) return new(CustomerMatch.Ambiguous, null, null);
+            if (matches.Count > 0)
+            {
+                var eligible = matches.Where(c =>
+                    AddressKeys.Part(string.Join(" ", new[] { c.FirstName, c.LastName }.Where(x => !string.IsNullOrWhiteSpace(x)))) == submittedName &&
+                    (string.IsNullOrWhiteSpace(c.Email) || string.IsNullOrWhiteSpace(submittedEmail) ||
+                     string.Equals(c.Email.Trim(), submittedEmail, StringComparison.OrdinalIgnoreCase)) &&
+                    ((!string.IsNullOrWhiteSpace(c.Email) && !string.IsNullOrWhiteSpace(submittedEmail) &&
+                      string.Equals(c.Email.Trim(), submittedEmail, StringComparison.OrdinalIgnoreCase)) ||
+                     (isDelivery && TryParseAddress(deliveryAddress, out var submitted) &&
+                      c.Addresses.Any(a => !a.IsArchived && AddressKeys.Create(a.Line1, a.Line2, a.City, a.Postcode) ==
+                          AddressKeys.Create(submitted.Line1, submitted.Line2, "", submitted.Postcode))))).ToList();
+                if (eligible.Count != 1) return new(CustomerMatch.Ambiguous, null, null);
+                selectedCustomerId = eligible[0].Id;
+            }
+            else if (!string.IsNullOrWhiteSpace(submittedEmail) &&
+                await db.Customers.AnyAsync(c => c.Email != null && c.Email == submittedEmail, ct))
+                return new(CustomerMatch.Ambiguous, null, null);
+        }
         if (selectedCustomerId.HasValue && matches.All(c => c.Id != selectedCustomerId.Value))
             return new(CustomerMatch.InvalidPhone, null, null);
         if (matches.Count > 1 && !selectedCustomerId.HasValue) return new(CustomerMatch.Ambiguous, null, null);
@@ -41,6 +67,7 @@ public sealed class CustomerManagement(AniseDbContext db)
                 { customer.FirstName = first; customer.LastName = last; }
             }
             db.Customers.Add(customer);
+            if (websiteGuest && !string.IsNullOrWhiteSpace(email)) customer.Email = email.Trim();
         }
         if (isOrder) customer.LastOrderAtUtc = now;
         CustomerAddress? address = null;
@@ -58,7 +85,7 @@ public sealed class CustomerManagement(AniseDbContext db)
             if (isOrder) address.LastUsedAtUtc = now;
             // Clear the old default before the new address is inserted or updated.
             // The filtered unique index checks each SQL statement independently.
-            if (!address.IsDefault && (isOrder || !customer.Addresses.Any(a => !a.IsArchived && a.IsDefault)))
+            if (!address.IsDefault && ((isOrder && !customer.Addresses.Any(a => !a.IsArchived && a.IsDefault && a.LastUsedAtUtc > now)) || !customer.Addresses.Any(a => !a.IsArchived && a.IsDefault)))
             {
                 var oldDefaults = customer.Addresses.Where(a => a != address && !a.IsArchived && a.IsDefault).ToList();
                 if (oldDefaults.Count > 0)
