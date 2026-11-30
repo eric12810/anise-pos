@@ -95,6 +95,8 @@ using (var model = new AniseDbContext(new DbContextOptionsBuilder<AniseDbContext
     if (!customer.GetIndexes().Any(x => x.Properties.Select(p => p.Name).SequenceEqual([nameof(Customer.NormalizedPhone)]) && !x.IsUnique) ||
         !address.GetIndexes().Any(x => x.IsUnique && x.GetFilter() == "[IsArchived] = 0" && x.Properties.Select(p => p.Name).SequenceEqual([nameof(CustomerAddress.CustomerId), nameof(CustomerAddress.AddressKey)])) ||
         !address.GetIndexes().Any(x => x.IsUnique && x.GetFilter() == "[IsDefault] = 1 AND [IsArchived] = 0") ||
+        customer.FindProperty(nameof(Customer.UpdatedAtUtc))?.IsConcurrencyToken != true ||
+        address.FindProperty(nameof(CustomerAddress.UpdatedAtUtc))?.IsConcurrencyToken != true ||
         order.FindProperty(nameof(Order.CustomerAddressId))?.IsNullable != true ||
         order.GetForeignKeys().First(x => x.Properties.Any(p => p.Name == nameof(Order.CustomerAddressId))).DeleteBehavior != DeleteBehavior.Restrict)
         throw new Exception("Customer/address model constraints or nullable order relationship failed.");

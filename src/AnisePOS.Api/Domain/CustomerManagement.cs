@@ -39,7 +39,7 @@ public sealed class CustomerManagement(AniseDbContext db)
                     ((!string.IsNullOrWhiteSpace(c.Email) && !string.IsNullOrWhiteSpace(submittedEmail) &&
                       string.Equals(c.Email.Trim(), submittedEmail, StringComparison.OrdinalIgnoreCase)) ||
                      (isDelivery && TryParseAddress(deliveryAddress, out var submitted) &&
-                      c.Addresses.Any(a => !a.IsArchived && AddressKeys.Create(a.Line1, a.Line2, a.City, a.Postcode) ==
+                      c.Addresses.Any(a => !a.IsArchived && AddressKeys.Create(a.Line1, a.Line2, "", a.Postcode) ==
                           AddressKeys.Create(submitted.Line1, submitted.Line2, "", submitted.Postcode))))).ToList();
                 if (eligible.Count != 1) return new(CustomerMatch.Ambiguous, null, null);
                 selectedCustomerId = eligible[0].Id;
@@ -75,7 +75,7 @@ public sealed class CustomerManagement(AniseDbContext db)
         {
             var key = AddressKeys.Create(parsed.Line1, parsed.Line2, "", parsed.Postcode);
             address = customer.Addresses.FirstOrDefault(a => !a.IsArchived &&
-                (a.AddressKey == key || AddressKeys.Create(a.Line1, a.Line2, a.City, a.Postcode) == key));
+                (a.AddressKey == key || AddressKeys.Create(a.Line1, a.Line2, "", a.Postcode) == key));
             if (address is null)
             {
                 address = new CustomerAddress { Customer = customer, Line1 = parsed.Line1, Line2 = parsed.Line2,
@@ -85,7 +85,7 @@ public sealed class CustomerManagement(AniseDbContext db)
             if (isOrder) address.LastUsedAtUtc = now;
             // Clear the old default before the new address is inserted or updated.
             // The filtered unique index checks each SQL statement independently.
-            if (!address.IsDefault && ((isOrder && !customer.Addresses.Any(a => !a.IsArchived && a.IsDefault && a.LastUsedAtUtc > now)) || !customer.Addresses.Any(a => !a.IsArchived && a.IsDefault)))
+            if (!address.IsDefault && !customer.Addresses.Any(a => !a.IsArchived && a.IsDefault))
             {
                 var oldDefaults = customer.Addresses.Where(a => a != address && !a.IsArchived && a.IsDefault).ToList();
                 if (oldDefaults.Count > 0)

@@ -2,6 +2,12 @@
   const nav = document.querySelector('.pos-navigation');
   if (!nav) return;
   const header = nav.closest('header');
+  const customerLink = document.createElement('a');
+  customerLink.href = '/customers.html';
+  customerLink.textContent = 'Customers';
+  customerLink.dataset.roles = 'Owner,Manager,Cashier';
+  customerLink.hidden = true;
+  nav.querySelector('a[href="/menu-admin.html"]')?.before(customerLink);
   const updateHeight = () => document.documentElement.style.setProperty('--pos-header-height', header.offsetHeight + 'px');
   if (window.ResizeObserver) new ResizeObserver(updateHeight).observe(header);
   else window.addEventListener('resize', updateHeight);

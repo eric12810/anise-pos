@@ -89,10 +89,16 @@ builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationSc
             context.Response.StatusCode = StatusCodes.Status401Unauthorized;
             return Task.CompletedTask;
         };
+        options.Events.OnRedirectToAccessDenied = context =>
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            return Task.CompletedTask;
+        };
     });
 builder.Services.AddAuthorizationBuilder()
     .AddPolicy("ManageMenu", policy => policy.RequireRole("Owner", "Manager"))
     .AddPolicy("ViewReports", policy => policy.RequireRole("Owner", "Manager"))
+    .AddPolicy("ManageCustomers", policy => policy.RequireRole("Owner", "Manager"))
     .AddPolicy("ManageStaff", policy => policy.RequireRole("Owner"))
     .AddPolicy("GoogleRoutesDiagnosticOwner", policy => policy.RequireRole("Owner"));
 
@@ -260,6 +266,7 @@ app.MapStaffPushEndpoints();
 app.MapCallerEventEndpoints();
 
 app.MapReportEndpoints();
+app.MapCustomerEndpoints();
 app.MapAdminEndpoints();
 app.MapPromotionEndpoints();
 app.MapStaffAuthEndpoints();
