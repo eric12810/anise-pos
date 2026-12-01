@@ -43,8 +43,8 @@ tested and explicitly accepted.
    artifact. A protected environment approval gates the job. An authorised
    operator checks SQL identity and mapped schema with read-only queries in an
    existing production SQL session without starting the API. Fresh protected
-   evidence must identify the effective IIS site/config,
-   SQL identity, runtime, working secure startup logging, schema compatibility,
+   evidence must identify the effective IIS site/config, SQL identity, runtime,
+   schema compatibility,
    and two distinct retained/restorable application and SQL backups. The engine
    verifies and archives all current managed files before uploading. No SQL is
    changed. No release is called healthy before the retried health response.
@@ -133,7 +133,6 @@ and expires after 24 hours. Required fields are:
   },
   "schema_compatible": true,
   "runtime_compatible": true,
-  "startup_logging_verified": true,
   "pending_sql_migrations": [],
   "backups": {
     "application": {"reference": "PRIVATE_APP_BACKUP_ID", "retained": true, "restorable": true},
@@ -146,18 +145,18 @@ These booleans are attestations, not automatic Winserve or backup-provider
 checks. Before activation, an authorised operator must verify the **effective**
 IIS `web.config`, inherited/site variables and `ConnectionStrings__AniseDatabase`,
 `DB_NAME()`/`@@SERVERNAME` and mapped schema with read-only SQL queries, .NET
-runtime, actual stdout logging location/permissions/retention, and restorable
-private backups. Do not place a connection string, password or log contents in
+runtime and restorable private backups. Do not place a connection string,
+password or log contents in
 this JSON. The protected schema attestation must cover mapped columns, types,
 constraints, indexes and migration history. The workflow checks that this
 attestation matches the exact artifact and is less than 24 hours old; it does
 not independently connect to SQL or execute the API's startup SQL.
 
-Startup exception collection remains a hosting-side operation: Winserve must
-confirm a private writable log directory outside public `wwwroot`, log rotation
-and restricted access; the relevant exception should be attached to a private
-incident record, with secrets and customer data redacted. A workflow should
-report the log reference and failure phase, never publish raw startup logs.
+Startup exception collection remains a hosting-side operation. It is not a
+release preflight requirement because the hosted site cannot currently provide
+verified private writable stdout logs. If a startup failure occurs, use the
+available private hosting diagnostics and redact secrets and customer data
+before sharing them. Never publish raw startup logs in a workflow.
 The unresolved production HTTP 500.30 exception must be investigated separately.
 
 ## Migration and activation

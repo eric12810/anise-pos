@@ -431,7 +431,7 @@ class V2Tests(unittest.TestCase):
                                        "query_read_only": True, "database": PROD.database,
                                        "server": "mssqluk20.prosql.net", "schema_compatible": True},
                         schema_compatible=True,
-                        runtime_compatible=True, startup_logging_verified=True,
+                        runtime_compatible=True,
                         pending_sql_migrations=[], backups={
                             "application": {"reference": "private/app/backup-123", "restorable": True, "retained": True},
                             "database": {"reference": "private/sql/backup-123", "restorable": True, "retained": True}})

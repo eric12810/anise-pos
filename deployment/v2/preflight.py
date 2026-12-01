@@ -38,8 +38,6 @@ def validate_evidence(raw, target, artifact, *, now=None):
             raise ValueError("Active IIS configuration check required")
         if evidence["schema_compatible"] is not True or evidence["runtime_compatible"] is not True:
             raise ValueError("Schema or Winserve runtime compatibility unverified")
-        if evidence["startup_logging_verified"] is not True:
-            raise ValueError("Secure startup logging in active IIS site unverified")
         backups = evidence["backups"]
         for kind in ("application", "database"):
             backup = backups[kind]
