@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
+from urllib.error import HTTPError
 from zipfile import ZipFile
 
 from deployment.v2 import cli, engine, model, preflight, transport
@@ -223,26 +224,133 @@ class V2Tests(unittest.TestCase):
         baseline(ftp, self.root)
         replacement = artifact(Path(self.temp.name) / "replacement", b"new")
         with mock.patch.object(ftp, "get", wraps=ftp.get) as get:
-            engine.staging_deploy(ftp, TARGET, replacement, NEW, health_check=lambda _: None, sleeper=lambda _: None)
+            engine.staging_deploy(ftp, TARGET, replacement, NEW, health_check=lambda _: None,
+                                  maintenance_check=lambda *_: None, sleeper=lambda _: None)
         downloaded = [call.args[0] for call in get.call_args_list]
         self.assertNotIn("wwwroot/pos.html", downloaded)
         self.assertEqual(ftp.files["AnisePOS.Api.dll"], b"new")
         self.assertEqual(ftp.files["wwwroot/pos.html"], b"pos")
 
-    def test_verified_upload_retries_transient_ftps_failure(self):
+    def test_verified_upload_retries_four_times_with_staging_backoff(self):
         ftp = FakeFTP()
         real_put = ftp.put
         attempts = 0
         def flaky_put(name, content):
             nonlocal attempts
             attempts += 1
-            if attempts == 1:
+            if attempts <= 4:
                 raise RuntimeError("FTPS operation failed (curl exit 18)")
             real_put(name, content)
-        with mock.patch.object(ftp, "put", side_effect=flaky_put), mock.patch.object(engine.time, "sleep"):
+        with mock.patch.object(ftp, "put", side_effect=flaky_put), mock.patch.object(engine.time, "sleep") as sleep:
             engine.verified_put(ftp, "retry.txt", b"verified")
-        self.assertEqual(attempts, 2)
+        self.assertEqual(attempts, 5)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [5, 10, 20, 30])
         self.assertEqual(ftp.files["retry.txt"], b"verified")
+
+    def test_verified_upload_exhausts_staging_attempts_without_weakening_checks(self):
+        ftp = FakeFTP()
+        with mock.patch.object(ftp, "put", side_effect=RuntimeError("FTPS operation failed (curl exit 25)")) as put, \
+             mock.patch.object(engine.time, "sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "curl exit 25"):
+                engine.verified_put(ftp, "retry.txt", b"verified")
+        self.assertEqual(put.call_count, 5)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [5, 10, 20, 30])
+
+        ftp = FakeFTP(PROD)
+        with mock.patch.object(ftp, "put", side_effect=RuntimeError("FTPS operation failed (curl exit 25)")) as put, \
+             mock.patch.object(engine.time, "sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "curl exit 25"):
+                engine.verified_put(ftp, "retry.txt", b"verified")
+        put.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_verified_upload_keeps_retry_eligibility_and_hash_verification(self):
+        ftp = FakeFTP()
+        with mock.patch.object(ftp, "put", side_effect=RuntimeError("Unrelated failure")) as put, \
+             mock.patch.object(engine.time, "sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "Unrelated failure"):
+                engine.verified_put(ftp, "retry.txt", b"verified")
+        put.assert_called_once()
+        sleep.assert_not_called()
+
+        real_get = ftp.get
+        reads = 0
+        def corrupted_first_read(name):
+            nonlocal reads
+            reads += 1
+            return b"corrupt" if reads == 1 else real_get(name)
+        with mock.patch.object(ftp, "get", side_effect=corrupted_first_read), \
+             mock.patch.object(engine.time, "sleep") as sleep:
+            engine.verified_put(ftp, "retry.txt", b"verified")
+        self.assertEqual(reads, 2)
+        sleep.assert_called_once_with(5)
+
+    def test_maintenance_poll_accepts_exact_offline_body_on_http_503(self):
+        marker = b"<html><body>POS deployment in progress</body></html>\n"
+        requests = []
+        def opener(request, *, timeout):
+            requests.append((request, timeout))
+            if len(requests) == 1:
+                return io.BytesIO(b'{"status":"ok","database":"ok"}')
+            raise HTTPError(request.full_url, 503, "Service Unavailable", {}, io.BytesIO(marker))
+        sleeps = []
+        engine.verify_maintenance(TARGET.url, marker, attempts=3, opener=opener, sleeper=sleeps.append)
+        self.assertEqual(sleeps, [5])
+        self.assertEqual([timeout for _, timeout in requests], [5, 5])
+        self.assertNotEqual(requests[0][0].full_url, requests[1][0].full_url)
+        self.assertEqual(requests[0][0].get_header("Cache-control"), "no-store")
+
+    def test_maintenance_poll_is_bounded_and_requires_matching_body(self):
+        sleeps = []
+        with self.assertRaisesRegex(RuntimeError, "maintenance mode"):
+            engine.verify_maintenance(TARGET.url, b"offline", attempts=3,
+                                      opener=lambda *_args, **_kwargs: io.BytesIO(b"unrelated 503 page"),
+                                      sleeper=sleeps.append)
+        self.assertEqual(sleeps, [5, 5])
+
+    def test_staging_deploy_confirms_maintenance_then_waits_30_seconds_before_upload(self):
+        ftp = FakeFTP()
+        baseline(ftp, self.root)
+        replacement = artifact(Path(self.temp.name) / "replacement", b"new")
+        events = []
+        real_put = ftp.put
+        def traced_put(name, content):
+            events.append(("put", name))
+            real_put(name, content)
+        with mock.patch.object(ftp, "put", side_effect=traced_put):
+            engine.staging_deploy(ftp, TARGET, replacement, NEW, health_check=lambda _: None,
+                                  maintenance_check=lambda url, marker: events.append(("maintenance", url, marker)),
+                                  sleeper=lambda seconds: events.append(("sleep", seconds)))
+        self.assertLess(events.index(("put", engine.OFFLINE)), next(i for i, event in enumerate(events) if event[0] == "maintenance"))
+        self.assertLess(next(i for i, event in enumerate(events) if event[0] == "maintenance"), events.index(("sleep", 30)))
+        self.assertLess(events.index(("sleep", 30)), events.index(("put", "AnisePOS.Api.dll")))
+        self.assertEqual(ftp.files["AnisePOS.Api.dll"], b"new")
+
+    def test_staging_deploy_stops_safely_when_maintenance_is_unconfirmed(self):
+        ftp = FakeFTP()
+        baseline(ftp, self.root)
+        replacement = artifact(Path(self.temp.name) / "replacement", b"new")
+        with mock.patch.object(ftp, "put", wraps=ftp.put) as put:
+            with self.assertRaisesRegex(RuntimeError, "maintenance mode"):
+                engine.staging_deploy(ftp, TARGET, replacement, NEW, health_check=lambda _: None,
+                                      maintenance_check=lambda *_: (_ for _ in ()).throw(RuntimeError("maintenance mode")),
+                                      sleeper=lambda _: self.fail("IIS grace wait should not run"))
+        self.assertNotIn("AnisePOS.Api.dll", [call.args[0] for call in put.call_args_list])
+        self.assertIn(engine.OFFLINE, ftp.files)
+        self.assertEqual(model.parse_state(ftp.files[engine.HEALTHY], TARGET)["release"], OLD)
+        self.assertEqual(model.parse_state(ftp.files[engine.record_name(NEW)], TARGET)["phase"], "failed")
+
+    def test_staging_health_extends_retries_without_changing_database_requirement(self):
+        with mock.patch.object(engine, "health") as health:
+            engine.staging_health(TARGET.url)
+        health.assert_called_once_with(TARGET.url, attempts=30, interval=10)
+        responses = [io.BytesIO(b'{"status":"ok","database":"unavailable"}'),
+                     io.BytesIO(b'{"status":"ok","database":"ok"}')]
+        for response in responses:
+            response.status = 200
+        sleeps = []
+        engine.health(TARGET.url, attempts=2, opener=lambda *_args, **_kwargs: responses.pop(0), sleeper=sleeps.append)
+        self.assertEqual(sleeps, [10])
 
     def test_staging_recovery_uses_exact_last_healthy_artifact(self):
         ftp = FakeFTP()
@@ -250,7 +358,8 @@ class V2Tests(unittest.TestCase):
         replacement = artifact(Path(self.temp.name) / "replacement", b"new")
         with self.assertRaises(RuntimeError):
             engine.staging_deploy(ftp, TARGET, replacement, NEW,
-                                  health_check=lambda _: (_ for _ in ()).throw(RuntimeError("500.30")), sleeper=lambda _: None)
+                                  health_check=lambda _: (_ for _ in ()).throw(RuntimeError("500.30")),
+                                  maintenance_check=lambda *_: None, sleeper=lambda _: None)
         with self.assertRaisesRegex(RuntimeError, "Recovery artifact differs"):
             engine.staging_recover(ftp, TARGET, replacement, NEW, health_check=lambda _: None, sleeper=lambda _: None)
         self.assertEqual(engine.staging_recover(ftp, TARGET, self.root, NEW,

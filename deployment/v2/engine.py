@@ -5,7 +5,8 @@ import json
 from pathlib import Path, PurePosixPath
 import secrets
 import time
-from urllib.request import urlopen
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 import zipfile
 
 from .model import package, parse_state, state_bytes
@@ -24,7 +25,8 @@ def read_state(ftp, target, name):
 
 
 def verified_put(ftp, name, content):
-    attempts = 3 if ftp.target.name == "staging" else 1
+    attempts = 5 if ftp.target.name == "staging" else 1
+    retry_delays = (5, 10, 20, 30)
     for attempt in range(attempts):
         try:
             ftp.put(name, content)
@@ -35,7 +37,7 @@ def verified_put(ftp, name, content):
             if attempt == attempts - 1 or not str(error).startswith(("FTPS operation failed (curl exit ", "FTPS download verification failed:")):
                 raise
             print("FTPS transfer retry:", name, "attempt", attempt + 2, flush=True)
-            time.sleep(attempt + 1)
+            time.sleep(retry_delays[attempt])
 
 
 def publish_state(ftp, target, name, content):
@@ -127,6 +129,31 @@ def health(url, *, attempts=18, interval=10, opener=urlopen, sleeper=time.sleep)
         if number + 1 < attempts:
             sleeper(interval)
     raise RuntimeError("POS did not become healthy after startup grace/retries: " + last)
+
+
+def staging_health(url):
+    # Production retains the existing health window; staging can wait longer for IIS startup.
+    health(url, attempts=30, interval=10)
+
+
+def verify_maintenance(url, marker, *, attempts=12, interval=5, opener=urlopen, sleeper=time.sleep):
+    """Confirm IIS serves this release's offline file, including its HTTP 503 body."""
+    for number in range(attempts):
+        request = Request(url + "/health?maintenance=" + secrets.token_hex(8),
+                          headers={"Cache-Control": "no-store"})
+        try:
+            try:
+                response = opener(request, timeout=5)
+            except HTTPError as error:
+                response = error
+            with response:
+                if response.read(len(marker) + 1) == marker:
+                    return
+        except Exception:
+            pass
+        if number + 1 < attempts:
+            sleeper(interval)
+    raise RuntimeError("Staging did not enter verified IIS maintenance mode")
 
 
 def inspect(ftp, target):
@@ -240,7 +267,8 @@ def deploy(ftp, target, root, release, *, health_check=health, sleeper=time.slee
         raise
 
 
-def staging_deploy(ftp, target, root, release, *, health_check=health, sleeper=time.sleep):
+def staging_deploy(ftp, target, root, release, *, health_check=staging_health,
+                   maintenance_check=verify_maintenance, sleeper=time.sleep):
     """Fast staging install using the healthy manifest as the unchanged-file baseline."""
     if target.name != "staging":
         raise ValueError("Fast deployment is staging-only")
@@ -259,7 +287,8 @@ def staging_deploy(ftp, target, root, release, *, health_check=health, sleeper=t
     transitions = []
     verified_put(ftp, OFFLINE, marker)
     try:
-        sleeper(15)
+        maintenance_check(target.url, marker)
+        sleeper(30)
         known_dirs = {str(PurePosixPath(name).parent) for name in current["files"]}
         install_files(ftp, target, root, changed, known_dirs=known_dirs,
                       progress=lambda name: print("STAGING installing:", name, flush=True))
@@ -292,7 +321,8 @@ def staging_deploy(ftp, target, root, release, *, health_check=health, sleeper=t
         raise
 
 
-def staging_recover(ftp, target, root, expected_failed_release, *, health_check=health, sleeper=time.sleep):
+def staging_recover(ftp, target, root, expected_failed_release, *, health_check=staging_health,
+                    sleeper=time.sleep):
     """Restore the last healthy staging artifact without a per-deploy remote archive."""
     if target.name != "staging":
         raise ValueError("Artifact recovery is staging-only")

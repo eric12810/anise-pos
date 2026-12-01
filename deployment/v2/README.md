@@ -1,10 +1,10 @@
 # POS Deployment V2 — design and activation record
 
-V2 is implemented **alongside** the current deployment system. The three YAML files in
-`deployment/v2/workflows/` are templates, not active GitHub Actions workflows. Nothing
-in this directory has deployed to either Winserve site or connected to either SQL
-database. Production currently returns HTTP 500.30 for the newest application; V2
-does not diagnose or fix that startup exception.
+The active staging workflow is `.github/workflows/pos-v2-staging.yml` and uses
+this V2 engine. The YAML files in `deployment/v2/workflows/` are templates,
+not active GitHub Actions workflows. The assessment below records the original
+design decisions; the staging behavior described here reflects the current
+engine.
 
 ## Assessment of the current system
 
@@ -34,7 +34,8 @@ tested and explicitly accepted.
 1. **Staging** builds, tests and packages one commit. It removes generated
    `web.config`, hashes all remaining files, retains the exact artifact, verifies
    the existing managed application archive, installs via the shared engine,
-   waits for IIS to release files, then retries `/health` for up to about three
+   verifies that IIS serves the exact `app_offline.htm` body, waits another 30
+   seconds before replacing files, then retries `/health` for up to about five
    minutes. `/health` must report both application and database OK. Only then is
    the release marked healthy. A failed install leaves `app_offline.htm` and the
    last healthy pointer intact.
@@ -73,6 +74,35 @@ State publication uses a verified `.pending` upload and same-directory Winserve
 rename. Leftover `.pending`, `.previous` or `app_offline.htm` blocks another
 normal deployment for recovery review. GitHub artifacts alone are not treated
 as installed or healthy release history.
+
+## Staging IIS shutdown and transfer retries
+
+After uploading and downloading `app_offline.htm` to verify its bytes, staging
+polls the site's `/health` URL with a fresh cache-busting query. It accepts
+the exact offline-file body even when IIS returns HTTP 503. Polling is bounded
+to 12 requests, each with a five-second timeout and five seconds between
+requests. A missing or different response stops the deployment and retains
+the offline marker for recovery review. A matching response confirms that IIS
+is serving maintenance content; it does not prove that the process has exited
+or released every DLL. The separate 30-second grace period always follows
+confirmation before the first changed file is uploaded.
+
+Staging verified uploads make at most five attempts. The four retry waits are
+5, 10, 20 and 30 seconds. Only the existing eligible FTPS-operation and
+download-hash-verification failures are retried; every successful upload is
+still downloaded and hashed. Production keeps its single attempt, existing
+shutdown behavior and health window. Staging and staging recovery allow 30
+application-health attempts at ten-second intervals after removing the marker.
+The health endpoint must still confirm both application and database health.
+
+On 1 December 2026, diagnostic deployment run 46630030319 uploaded every
+changed file with the staging application pool stopped, then exhausted the
+existing 18 health attempts over 176 seconds. The pool was still stopped at
+that point and was restarted for recovery. This explains the failed health
+check as the expected result of the diagnostic setup, although the sanitised
+workflow log does not expose individual HTTP responses or rule out a separate
+startup error. The two earlier DLL transfer failures remain unproven as IIS
+locks: curl exits 25 and 13 also leave an FTPS-side fault possible.
 
 ## Protected evidence contract
 
