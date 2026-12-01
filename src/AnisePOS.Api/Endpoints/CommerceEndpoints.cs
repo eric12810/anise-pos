@@ -15,9 +15,18 @@ public static class CommerceEndpoints
         var split = name.LastIndexOf(' ', Math.Min(80, name.Length - 1));
         return split < 0 ? (name, null) : (name[..split].Trim(), name[(split + 1)..].Trim());
     }
+    private static bool ValidOptionalCustomerName(string? name)
+    {
+        if (name is null) return true;
+        if (name.Any(char.IsControl)) return false;
+        name = name.Trim();
+        if (name.Length == 0) return true;
+        if (name.Length > 160) return false;
+        var parts = CustomerNameParts(name);
+        return parts.First.Length is >= 1 and <= 80 && (parts.Last?.Length ?? 0) <= 80;
+    }
     public static bool ValidSavedCustomerAddress(string? name, string? phone, string? postcode, string? line1, string? line2) =>
-        !string.IsNullOrWhiteSpace(name) && name.Trim().Length <= 160 && !name.Any(char.IsControl) &&
-        CustomerNameParts(name.Trim()) is var parts && parts.First.Length is >= 1 and <= 80 && (parts.Last?.Length ?? 0) <= 80 &&
+        ValidOptionalCustomerName(name) &&
         !string.IsNullOrWhiteSpace(phone) && phone.Trim().Length <= 30 && TelephoneNumbers.Normalize(phone) is not null &&
         !string.IsNullOrWhiteSpace(postcode) && postcode.Trim().Length is >= 5 and <= 20 && !postcode.Any(char.IsControl) &&
         !string.IsNullOrWhiteSpace(line1) && line1.Trim().Length <= 150 && !line1.Any(char.IsControl) &&
@@ -463,7 +472,7 @@ public static class CommerceEndpoints
         orders.MapPost("/customer-address", async (SaveCustomerAddressRequest request, AniseDbContext db) =>
         {
             if (!ValidSavedCustomerAddress(request.Name, request.Phone, request.Postcode, request.AddressLine1, request.AddressLine2))
-                return Results.ValidationProblem(new Dictionary<string, string[]> { ["customerAddress"] = ["Enter a name, valid phone number, postcode and address line 1. Check field lengths."] });
+                return Results.ValidationProblem(new Dictionary<string, string[]> { ["customerAddress"] = ["Enter a valid phone number, postcode and address line 1. Check field lengths."] });
             var addressText = string.Join("\n", new[] { request.Postcode, request.AddressLine1, request.AddressLine2 }
                 .Where(part => !string.IsNullOrWhiteSpace(part)));
             if (!CustomerManagement.TryParseAddress(addressText, out _))

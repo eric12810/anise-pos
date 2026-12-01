@@ -30,6 +30,7 @@ function setup(ok=true){
 
 test('Save address posts only customer details and keeps the cart',async()=>{
   assert.match(pos,/<button id="find-address"[^>]*>Map<\/button><\/div><div class="address-actions"><button id="google-search"[^>]*>Search Google<\/button><button id="save-address"/);
+  assert.match(pos,/<label>Address line 2<input id="delivery-address-2"/);
   const {context,state,elements,calls}=setup();
   await elements['#save-address'].onclick();
   assert.equal(calls.length,1);
@@ -39,6 +40,15 @@ test('Save address posts only customer details and keeps the cart',async()=>{
   assert.equal(state.cart.length,1);
   assert.equal(elements['#save-address'].disabled,false);
   assert.equal(context.savingAddress,false);
+  assert.match(elements['#save-address-status'].textContent,/No order placed/);
+});
+
+test('Save address accepts a blank customer name',async()=>{
+  const {elements,calls}=setup();
+  elements['#customer-name'].value='  ';
+  await elements['#save-address'].onclick();
+  assert.equal(calls.length,1);
+  assert.equal(JSON.parse(calls[0].options.body).name,'');
   assert.match(elements['#save-address-status'].textContent,/No order placed/);
 });
 

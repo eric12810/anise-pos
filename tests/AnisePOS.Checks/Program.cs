@@ -116,8 +116,10 @@ using (var model = new AniseDbContext(new DbContextOptionsBuilder<AniseDbContext
 
 var day1 = new DateTimeOffset(2026, 11, 12, 0, 0, 0, TimeSpan.Zero);
 if (!CommerceEndpoints.ValidSavedCustomerAddress("Jane Smith", "07123456789", "NW1 8ET", "10 High Street", "Flat 2") ||
+    !CommerceEndpoints.ValidSavedCustomerAddress("", "07123456789", "NW1 8ET", "10 High Street", null) ||
+    !CommerceEndpoints.ValidSavedCustomerAddress(null, "07123456789", "NW1 8ET", "10 High Street", null) ||
     CommerceEndpoints.ValidSavedCustomerAddress("Jane Smith", "", "NW1 8ET", "10 High Street", null) ||
-    CommerceEndpoints.ValidSavedCustomerAddress("", "07123456789", "NW1 8ET", "10 High Street", null) ||
+    CommerceEndpoints.ValidSavedCustomerAddress("Jane\nSmith", "07123456789", "NW1 8ET", "10 High Street", null) ||
     CommerceEndpoints.ValidSavedCustomerAddress("Jane Smith", "123", "NW1 8ET", "10 High Street", null) ||
     CommerceEndpoints.ValidSavedCustomerAddress("Jane Smith", "07123abc789", "NW1 8ET", "10 High Street", null) ||
     CommerceEndpoints.ValidSavedCustomerAddress("Jane Smith", "07123456789", "", "10 High Street", null) ||
