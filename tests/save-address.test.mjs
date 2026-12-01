@@ -29,7 +29,7 @@ function setup(ok=true){
 }
 
 test('Save address posts only customer details and keeps the cart',async()=>{
-  assert.match(pos,/<button id="find-address"[^>]*>Map<\/button><\/div><button id="save-address"/);
+  assert.match(pos,/<button id="find-address"[^>]*>Map<\/button><\/div><div class="address-actions"><button id="google-search"[^>]*>Search Google<\/button><button id="save-address"/);
   const {context,state,elements,calls}=setup();
   await elements['#save-address'].onclick();
   assert.equal(calls.length,1);
