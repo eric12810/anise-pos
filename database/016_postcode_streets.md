@@ -1,6 +1,12 @@
 # 016 — Local postcode and street directory
 
-Apply after `015_customer_address_foundation.sql`. This is an additive SQL Server migration. It creates an empty `PostcodeStreets` directory and an administrative audit table, and adds nullable `Orders.AddressProvenance`. It does not copy old orders or saved addresses. Apply separately to each environment only after verifying the connected database identity and a restorable backup. This phase does not authorise a hosted database change.
+Apply after `015_customer_address_foundation.sql`. This is an additive SQL Server migration. It creates an empty `PostcodeStreets` directory and an administrative audit table, and adds nullable `Orders.AddressProvenance`. It does not copy old orders or saved addresses. Apply separately to each environment only after verifying the connected database identity and a restorable backup. The staging application was separately authorised on 1 December 2026; production remains unapproved.
+
+## Staging application — 1 December 2026
+
+The user confirmed that the staging backup was restorable and authorised migration 016 through the open staging SQL connection. The SolidCP staging site root was `\pos-staging.loveanise.co.uk\wwwroot`; its deployed `web.config` identified `mssqluk20.prosql.net` / `anisedb`. The production site's deployed `web.config` separately identified `mssqluk20.prosql.net` / `anisedatabase`. Independent read-only SQL queries returned `anisedb` and `anisedatabase` for the staging and production connections respectively, both on server `emerald`. Before the write, staging had the 015 customer/address columns, no `AddressProvenance` column and neither 016 table. Inherited IIS/environment overrides were not independently visible in SolidCP.
+
+The SQL editor executed the exact migration script with an additional `DB_NAME() = N'anisedb'` guard. It reported “Commands completed successfully.” Postchecks found nullable `Orders.AddressProvenance` as `nvarchar(32)`, both new tables, the unique directory key index, the directory lookup index and the audit lookup index. Both new tables had zero rows and `@@TRANCOUNT` was zero. No application deployment or production write was performed. The hosting environment and database mapping must be checked again before any later deployment or database change.
 
 ## Verification SQL
 
@@ -44,4 +50,4 @@ Google's [Places policies](https://developers.google.com/maps/documentation/plac
 
 The management page shows active postcode and street counts, recent new rows, and suppressed rows. Lookup, match, local selection, and Google fallback counters are anonymous in-memory process counters. They reset on application restart and are not billing evidence. The lookup and selection rates are indicative only because the browser reuses a lookup for the same postcode. No exact cost saving is claimed. Directory learning uses a separate database scope after order commit, with a two-second timeout; failed learning never rolls back a successful order. A replayed website cash request or paid Stripe webhook can retry missed learning without creating a second order or increasing the confirmation count.
 
-Local database migration, record-level integration, browser network inspection, and iPad landscape checks must pass before calling Phase 7 complete. Do not deploy or push this work until separately approved.
+Browser network inspection and remaining hands-on iPad checks must pass before calling Phase 7 complete. Do not deploy or push this work until separately approved.
