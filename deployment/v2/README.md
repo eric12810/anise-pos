@@ -1,56 +1,10 @@
 # POS Deployment V2 — design and activation record
 
-## Production routine review — 19 November 2026
-
-The successful production run on 17 November (Actions run 44104854064) took
-12m55s. Its application backup step ran for 4m55s and install/health step for
-7m32s. The old logs have no internal FTPS or health counters, so the precise
-transfer and startup portions cannot be measured retrospectively. The backup
-downloads and verifies every managed file; install then downloads and hashes
-the same current files again. Both issue separate curl FTPS calls per file.
-
-The routine workflow now asks only for a successful V2 staging run ID.
-Protected `production` environment approval remains the
-release gate. The first-release and one-time bypass inputs were removed after
-the successful V2 release; their historical code and recovery records remain
-available for incident review. The bypass itself was removed from the CLI.
-
-The backup still reads and hashes every production managed file, checks the
-complete archive, and uploads it before activation. It writes a local receipt
-with the archive checksum and healthy release identity. Deploy verifies that
-archive and receipt, checks the live healthy pointers, and then uploads only
-changed files; it does not download all unchanged files a second time. An
-upload is read back and hashed. Production now prints FTPS call counts and
-elapsed time by operation, application backup elapsed time, and health time.
-Saving one remote verification pass may save several minutes, but the 3–6
-minute target remains unmeasured until a separately approved production run.
-
-After a failed install, the release workflow attempts application rollback
-from its verified pre-release archive. Rollback restores managed files only,
-checks failed-release additions before removing them, and requires application
-and database health before clearing maintenance. If FTPS or release state
-prevents safe automatic recovery, the release remains failed for protected
-manual rollback. Neither path modifies SQL or hosted configuration.
-
-| Check | Frequency |
-| --- | --- |
-| Exact successful staging artifact, production approval, fixed production target, unchanged schema-sensitive source, verified application archive, health | Every routine release |
-| Full schema compatibility review against the changed EF model, migrations and startup SQL | Whenever schema requirements change; previous evidence cannot be reused |
-| Database backup, migration plan, staging rehearsal and separate approval | Database migration only |
-| Runtime/logging, environment protection, backup restoration and remote drift audit | Periodic infrastructure review |
-| Legacy backup and first-release activation | Historical one-time procedure, removed from routine interface |
-
-The routine preflight evidence, manual SQL snapshot and live SQL probe were
-removed from application-only releases. A source comparison against the
-currently healthy production release blocks changes to `Program.cs`, EF data
-and domain mappings, and checked-in SQL scripts. Such changes require a
-separately approved schema release with fresh database verification; this
-workflow cannot waive the block. The Actions application archive expires after 90 days; its
-protected durable retrieval path still needs a rehearsal. Legacy incident
-workflows and artifacts are retained until V2 rollback is rehearsed live.
-
-The sections below retain the original V2 design and activation history.
-The active production workflow is `.github/workflows/pos-v2-production.yml`.
+The active staging workflow is `.github/workflows/pos-v2-staging.yml` and uses
+this V2 engine. The YAML files in `deployment/v2/workflows/` are templates,
+not active GitHub Actions workflows. The assessment below records the original
+design decisions; the staging behavior described here reflects the current
+engine.
 
 ## Assessment of the current system
 
@@ -80,31 +34,20 @@ tested and explicitly accepted.
 1. **Staging** builds, tests and packages one commit. It removes generated
    `web.config`, hashes all remaining files, retains the exact artifact, verifies
    the existing managed application archive, installs via the shared engine,
-   waits for IIS to release files, then retries `/health` for up to about three
+   verifies that IIS serves the exact `app_offline.htm` body, waits another 30
+   seconds before replacing files, then retries `/health` for up to about five
    minutes. `/health` must report both application and database OK. Only then is
    the release marked healthy. A failed install leaves `app_offline.htm` and the
    last healthy pointer intact.
 2. **Production** resolves a successful V2 staging run and its unexpired exact
-   artifact. A protected environment approval gates the job. A fresh, manually
-   reviewed metadata-only SQL record checks database identity, mapped schema,
-   index and migrations without starting the API or placing SQL credentials in
-   GitHub Actions. Protected evidence must identify the effective IIS site/config,
-   SQL identity, runtime, working secure startup logging, schema compatibility,
+   artifact. A protected environment approval gates the job. An authorised
+   operator checks SQL identity and mapped schema with read-only queries in an
+   existing production SQL session without starting the API. Fresh protected
+   evidence must identify the effective IIS site/config, SQL identity, runtime,
+   schema compatibility,
    and two distinct retained/restorable application and SQL backups. The engine
    verifies and archives all current managed files before uploading. No SQL is
    changed. No release is called healthy before the retried health response.
-   Historically, the **first** V2 production release selected `first_release` and
-   supplied the exact `APPROVE FIRST POS V2 PRODUCTION RELEASE` phrase. The same
-   protected workflow verifies the existing legacy production manifest and
-   every listed live file, retains a checksum-verified archive before upload,
-   and rechecks the live bytes against that archive immediately before install.
-   The previous application is recorded as **unhealthy/health unverified**;
-   it is never seeded as a healthy V2 release. A healthy V2 pointer is created
-   only if the new release's application and database health checks pass.
-   On failure, maintenance remains and the failed release is recorded. Recovery
-   from the legacy archive then requires a separately reviewed manual action;
-   the normal V2 rollback workflow cannot claim that unhealthy legacy state
-   was healthy. This path leaves hosted configuration and SQL unchanged.
 3. **Rollback** requires protected production approval, exact failed release
    SHA, and the pre-release application archive. It verifies the archive against
    the last healthy server pointer, verifies failed-release-only files before
@@ -133,6 +76,35 @@ rename. Leftover `.pending`, `.previous` or `app_offline.htm` blocks another
 normal deployment for recovery review. GitHub artifacts alone are not treated
 as installed or healthy release history.
 
+## Staging IIS shutdown and transfer retries
+
+After uploading and downloading `app_offline.htm` to verify its bytes, staging
+polls the site's `/health` URL with a fresh cache-busting query. It accepts
+the exact offline-file body even when IIS returns HTTP 503. Polling is bounded
+to 12 requests, each with a five-second timeout and five seconds between
+requests. A missing or different response stops the deployment and retains
+the offline marker for recovery review. A matching response confirms that IIS
+is serving maintenance content; it does not prove that the process has exited
+or released every DLL. The separate 30-second grace period always follows
+confirmation before the first changed file is uploaded.
+
+Staging verified uploads make at most five attempts. The four retry waits are
+5, 10, 20 and 30 seconds. Only the existing eligible FTPS-operation and
+download-hash-verification failures are retried; every successful upload is
+still downloaded and hashed. Production keeps its single attempt, existing
+shutdown behavior and health window. Staging and staging recovery allow 30
+application-health attempts at ten-second intervals after removing the marker.
+The health endpoint must still confirm both application and database health.
+
+On 1 December 2026, diagnostic deployment run 46630030319 uploaded every
+changed file with the staging application pool stopped, then exhausted the
+existing 18 health attempts over 176 seconds. The pool was still stopped at
+that point and was restarted for recovery. This explains the failed health
+check as the expected result of the diagnostic setup, although the sanitised
+workflow log does not expose individual HTTP responses or rule out a separate
+startup error. The two earlier DLL transfer failures remain unproven as IIS
+locks: curl exits 25 and 13 also leave an FTPS-side fault possible.
+
 ## Protected evidence contract
 
 `V2_PRODUCTION_PREFLIGHT_EVIDENCE` is a JSON object supplied through the
@@ -147,34 +119,20 @@ and expires after 24 hours. Required fields are:
   "ftps_host": "HOST_VERIFIED_IN_WINSERVE",
   "ftps_user": "liveposftp",
   "ftps_root": "/wwwroot",
-  "sql_server": "SERVER_RETURNED_BY_MANUAL_READ_ONLY_QUERY",
+  "sql_server": "SERVER_RETURNED_BY_SQL_IDENTITY_QUERY",
   "sql_database": "anisedatabase",
   "artifact_sha256": "64_HEX_CHARACTERS_FROM_PACKAGE_MANIFEST",
   "effective_iis_config_checked": true,
-  "sql_mode": "manual",
-  "manual_sql_review": {
-    "mode": "manual",
-    "reviewed_at": "FRESH_UTC_TIME_AFTER_QUERY",
-    "reviewed_by": "OWNER_ID",
-    "record_reference": "private/sql/review-YYYY-MM-DD",
-    "approval": "APPROVE POS PRODUCTION SQL PREFLIGHT",
-    "connection_host": "mssqluk20.prosql.net",
-    "observed_server": "VALUE_OF_@@SERVERNAME",
+  "sql_preflight": {
+    "checked_at": "2026-11-14T18:00:00Z",
+    "method": "authorised_sql_session",
+    "query_read_only": true,
     "database": "anisedatabase",
-    "release_commit": "bbfd19864093158a8d2123cc34bae6c97eb92049",
-    "artifact_sha256": "0041791ecf107370e054202ba3d4e9961b003c8908e985f21b06ff2784882c7b",
-    "snapshot_sha256": "SHA256_OF_PRIVATE_SQL_JSON_FILE",
-    "expected_schema_sha256": "SHA256_OF_OFFLINE_RELEASE_MODEL_JSON",
-    "migration_checksums": {
-      "010_order_lifecycle.sql": "6b8bda54f01669104f3bad0f8dcadedfa0e4f9f280c7d520963c0b278b005d7f",
-      "011_website_stripe_reconciliation.sql": "28cb172e7587a2a0d0fa04af4296db235d0ab543a9339a9b08c37c9e6ca43e93"
-    },
-    "pending_migrations": []
+    "server": "SERVER_RETURNED_BY_SQL_IDENTITY_QUERY",
+    "schema_compatible": true
   },
   "schema_compatible": true,
   "runtime_compatible": true,
-  "startup_logging": "verified",
-  "startup_logging_verified": true,
   "pending_sql_migrations": [],
   "backups": {
     "application": {"reference": "PRIVATE_APP_BACKUP_ID", "retained": true, "restorable": true},
@@ -183,78 +141,22 @@ and expires after 24 hours. Required fields are:
 }
 ```
 
-If Winserve cannot provide writable stdout logs or ANCM startup logs, record
-`"startup_logging": "host_unavailable"`, `"startup_logging_verified": false`,
-and `"startup_logging_limitation_acknowledged": true`. This is an explicit
-diagnostic limitation, not a claim that logging works. Post-deploy health and
-failed-release recovery requirements remain in force.
+These booleans are attestations, not automatic Winserve or backup-provider
+checks. Before activation, an authorised operator must verify the **effective**
+IIS `web.config`, inherited/site variables and `ConnectionStrings__AniseDatabase`,
+`DB_NAME()`/`@@SERVERNAME` and mapped schema with read-only SQL queries, .NET
+runtime and restorable private backups. Do not place a connection string,
+password or log contents in
+this JSON. The protected schema attestation must cover mapped columns, types,
+constraints, indexes and migration history. The workflow checks that this
+attestation matches the exact artifact and is less than 24 hours old; it does
+not independently connect to SQL or execute the API's startup SQL.
 
-The manual path takes the complete JSON result from `manual-sql-review.sql` and
-an offline EF schema generated from the **exact release source**. It checks
-all mapped tables, columns, SQL types, nullability, primary keys, indexes and
-foreign keys, plus the explicit 010/011 structures and checked-in checksums.
-If the migration-history table exists, its version/checksum rows must be added
-to the private snapshot and match the reviewed checksums; an absent history
-table is recorded as absent, not treated as proof of applied migrations. The
-010/011 structures are always checked. Snapshot and review must both be less
-than 24 hours old; the SHA-256 values cover the exact private files. This is
-reviewed operator evidence, not an authenticated observation by GitHub and not
-proof that the existing SQL account is permission restricted.
-
-In VS Code, select the existing production MSSQL connection, open
-`deployment/v2/manual-sql-review.sql`, and run the **whole file**. Check that
-the returned JSON says `database: anisedatabase`, save the entire JSON cell as
-a private UTF-8 `sql-snapshot.json` outside the repository with mode `0600`.
-Never add it to Git. If
-`migration_history.available` is true, inspect only that table's version and
-checksum columns with a separate read-only `SELECT`, add those records to the
-private JSON, and recheck its hash. Do not include application rows. The query
-does not start the API, execute migrations, or change the database. The
-connection host is recorded by the reviewer because `@@SERVERNAME` can be an
-instance name rather than the DNS host.
-
-Generate `expected-schema.json` from the verified release commit
-`bbfd19864093158a8d2123cc34bae6c97eb92049` with the offline
-`DbProbe --schema-json` command. The dormant production template checks out
-that exact commit and runs the current offline helper against its API source.
-For a local preflight, use an isolated checkout of the same commit; place the
-current `DbProbe/Program.cs` in its `DbProbe` directory before running it.
-Record SHA-256 of both JSON files in the private review. Populate the remaining
-Winserve, runtime, logging and backup attestations only after independent
-verification. The preflight-only command is:
-
-```sh
-python3 -m deployment.v2.cli preflight --environment production \
-  --artifact artifacts/staging --release bbfd19864093158a8d2123cc34bae6c97eb92049 \
-  --sql-mode manual --evidence /private/tmp/anise-v2-preflight/preflight.json \
-  --sql-snapshot /private/tmp/anise-v2-preflight/sql-snapshot.json \
-  --expected-schema /private/tmp/anise-v2-preflight/expected-schema.json
-```
-
-This command reads local files and exits before constructing FTPS transport.
-Its automated counterpart selects `--sql-mode automated` and supplies
-`--db-probe` from the existing `DbProbe --output` operation. The automated
-workflow branch requires a separately verified read-only SQL credential and
-checks the probe's application-table write permission result. Manual mode has
-no SQL credential in GitHub Actions. The full production workflow template
-remains dormant; an eventual deployment still requires production environment
-approval, `V2_ACTIVATED=yes`, verified backups, and healthy application checks.
-The raw SQL snapshot may exceed GitHub's single-secret size limit. The dormant
-workflow accepts only a zlib-compressed, base64-encoded copy in the protected
-production environment secret `V2_PRODUCTION_SQL_SNAPSHOT_ZLIB_B64`; the runner
-expands it into a new mode-0600 file with a 1 MB limit. To prepare that value
-privately, use Python to write `base64.b64encode(zlib.compress(snapshot_bytes, 9))`
-to a mode-0600 file outside the repository, then supply its contents through
-the protected GitHub secret interface. Never print it in CI logs or commit it.
-The SHA-256 in `manual_sql_review` covers the **uncompressed** JSON bytes.
-For the current 79,952-byte snapshot, the encoded compressed value is 4,748
-bytes. Do not activate the workflow until all other release gates pass.
-
-Startup exception collection remains a hosting-side operation: Winserve must
-confirm a private writable log directory outside public `wwwroot`, log rotation
-and restricted access; the relevant exception should be attached to a private
-incident record, with secrets and customer data redacted. A workflow should
-report the log reference and failure phase, never publish raw startup logs.
+Startup exception collection remains a hosting-side operation. It is not a
+release preflight requirement because the hosted site cannot currently provide
+verified private writable stdout logs. If a startup failure occurs, use the
+available private hosting diagnostics and redact secrets and customer data
+before sharing them. Never publish raw startup logs in a workflow.
 The unresolved production HTTP 500.30 exception must be investigated separately.
 
 ## Migration and activation
@@ -293,3 +195,34 @@ The V2 transport probe is `python3 -m deployment.v2.cli ftps-probe --environment
 with the protected staging FTPS environment and `V2_FTPS_PROBE_APPROVAL=PROBE STAGING FTPS`.
 It writes, verifies, renames and deletes one random disposable staging file.
 It was not run against Winserve in this development branch.
+
+## Fast staging deployment and recovery
+
+The active staging workflow uses `staging-deploy`. It compares the new artifact
+with the last healthy V2 manifest, uploads only changed managed files, and
+downloads each upload for verification. It does not download every unchanged
+remote file or create a full application archive on each run. The healthy
+manifest is therefore the baseline for unchanged files; out-of-band edits to
+those files are detected by application health or a separate full verification,
+not by the routine deployment. The production `deploy`, `backup`, and `rollback`
+paths retain their original full verification and backup behavior.
+
+After an interrupted or unhealthy staging deployment, choose **recover** in the
+POS V2 Staging Deploy workflow. Supply the successful V2 staging run ID for the
+last healthy release and the failed release's full commit SHA. The workflow
+resolves that run, downloads its exact retained artifact, checks it against the
+remote healthy manifest, restores managed application files, removes only
+verified failed-release additions, and requires healthy `/health` before
+restoring the current pointer. Hosted configuration, runtime data and SQL are
+untouched. The workflow will refuse recovery if the artifact has expired or
+does not match the last healthy state. GitHub retains these artifacts for 90
+days; export an exact healthy artifact to a protected location before that
+window expires if staging remains unchanged that long. Previous staging
+pre-deploy archives remain available for their original retention period.
+
+The fast deploy prints managed/changed/unchanged file counts and aggregate FTPS
+call counts and elapsed time for listings, downloads, uploads and commands.
+These timings include curl process startup and network time. Health polling is
+separate; measure the Actions step duration against the FTPS totals to identify
+IIS startup and health delay. No live staging deployment was performed while
+preparing this change.

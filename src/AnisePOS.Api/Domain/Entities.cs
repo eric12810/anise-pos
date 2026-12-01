@@ -77,6 +77,9 @@ public sealed class Customer : Entity
     public string? LastName { get; set; }
     public string? Email { get; set; }
     public string? Phone { get; set; }
+    public string? NormalizedPhone { get; set; }
+    public DateTimeOffset? LastOrderAtUtc { get; set; }
+    public bool IsArchived { get; set; }
     public ICollection<CustomerAddress> Addresses { get; set; } = new List<CustomerAddress>();
     public ICollection<Order> Orders { get; set; } = new List<Order>();
 }
@@ -91,6 +94,33 @@ public sealed class CustomerAddress : Entity
     public string City { get; set; } = string.Empty;
     public string? Postcode { get; set; }
     public bool IsDefault { get; set; }
+    public string? DeliveryInstructions { get; set; }
+    public DateTimeOffset? LastUsedAtUtc { get; set; }
+    public string AddressKey { get; set; } = string.Empty;
+    public bool IsArchived { get; set; }
+    public ICollection<Order> Orders { get; set; } = new List<Order>();
+}
+
+public sealed class PostcodeStreet : Entity
+{
+    public string Postcode { get; set; } = string.Empty;
+    public string NormalizedPostcode { get; set; } = string.Empty;
+    public string StreetName { get; set; } = string.Empty;
+    public string NormalizedStreetName { get; set; } = string.Empty;
+    public string DataSource { get; set; } = string.Empty;
+    public int ConfirmationCount { get; set; } = 1;
+    public DateTimeOffset FirstConfirmedAtUtc { get; set; }
+    public DateTimeOffset LastConfirmedAtUtc { get; set; }
+    public bool IsSuppressed { get; set; }
+}
+
+public sealed class PostcodeStreetAudit : Entity
+{
+    public Guid PostcodeStreetId { get; set; }
+    public string Action { get; set; } = string.Empty;
+    public string StaffId { get; set; } = string.Empty;
+    public string? PreviousValue { get; set; }
+    public string? NewValue { get; set; }
 }
 
 public enum OrderType { Collection, Delivery }
@@ -114,12 +144,16 @@ public sealed class Order : Entity
     public long OrderNumber { get; set; }
     public Guid? CustomerId { get; set; }
     public Customer? Customer { get; set; }
+    public Guid? CustomerAddressId { get; set; }
+    public CustomerAddress? CustomerAddress { get; set; }
     public OrderType OrderType { get; set; }
     public OrderStatus Status { get; set; } = OrderStatus.Draft;
     public string? CustomerName { get; set; }
     public string? CustomerPhone { get; set; }
     public string? Notes { get; set; }
     public string? DeliveryAddress { get; set; }
+    public string? AddressProvenance { get; set; }
+    public string? DeliveryInstructions { get; set; }
     public DateTimeOffset? EstimatedAtUtc { get; set; }
     public decimal Subtotal { get; set; }
     public decimal DiscountTotal { get; set; }

@@ -3,7 +3,6 @@ on:
   workflow_dispatch:
     inputs:
       staging_run_id: {description: 'Verified V2 staging run ID', required: true, type: string}
-      caller_schema_approval: {description: 'One-time caller schema approval; leave blank for routine releases', required: false, type: string}
 permissions: {contents: read, actions: read}
 concurrency: {group: anise-pos-production, cancel-in-progress: false}
 jobs:
@@ -27,14 +26,20 @@ jobs:
           run-id: '${{ inputs.staging_run_id }}'
           name: '${{ steps.resolve.outputs.artifact_name }}'
           path: artifacts/staging
-      - uses: actions/checkout@v4
-        with:
-          ref: '${{ steps.resolve.outputs.release }}'
-          path: release-source
-          persist-credentials: false
+      - name: Load protected Winserve, SQL, runtime and backup evidence
+        run: python3 -c 'import os,pathlib; pathlib.Path("preflight.json").write_text(os.environ["V2_PRODUCTION_PREFLIGHT_EVIDENCE"])'
+        env:
+          V2_PRODUCTION_PREFLIGHT_EVIDENCE: '${{ secrets.V2_PRODUCTION_PREFLIGHT_EVIDENCE }}'
+      - name: Verify exact artifact and protected evidence
+        run: python3 -m deployment.v2.cli preflight --environment production --evidence preflight.json
+        env: &production_identity
+          V2_PRODUCTION_FTPS_HOST: '${{ secrets.LIVE_FTPS_HOST }}'
+          V2_PRODUCTION_FTPS_USER: liveposftp
+          V2_PRODUCTION_FTPS_ROOT: /wwwroot
+          V2_PRODUCTION_SITE_URL: https://pos.loveanise.co.uk
+          V2_PRODUCTION_DATABASE: anisedatabase
       - name: Verify current managed files and retain pre-release archive
-        id: backup
-        run: python3 -m deployment.v2.cli backup --environment production --archive production-before.zip --backup-receipt production-before-receipt.json
+        run: python3 -m deployment.v2.cli backup --environment production --evidence preflight.json --archive production-before.zip
         env: &production_env
           V2_ACTIVATED: '${{ vars.V2_ACTIVATED }}'
           V2_PRODUCTION_FTPS_HOST: '${{ secrets.LIVE_FTPS_HOST }}'
@@ -43,16 +48,6 @@ jobs:
           V2_PRODUCTION_FTPS_ROOT: /wwwroot
           V2_PRODUCTION_SITE_URL: https://pos.loveanise.co.uk
           V2_PRODUCTION_DATABASE: anisedatabase
-      - uses: actions/checkout@v4
-        with:
-          ref: '${{ steps.backup.outputs.current_release }}'
-          path: current-source
-          persist-credentials: false
-      - name: Verify database requirements for exact release
-        run: python3 -m deployment.v2.schema_guard current-source release-source
-        env:
-          CALLER_SCHEMA_APPROVAL: '${{ inputs.caller_schema_approval }}'
-          RELEASE_SHA: '${{ steps.resolve.outputs.release }}'
       - uses: actions/upload-artifact@v4
         with:
           name: pos-v2-production-before-${{ github.run_id }}
@@ -60,18 +55,5 @@ jobs:
           if-no-files-found: error
           retention-days: 90
       - name: Install exact staging artifact and verify health
-        id: install
-        run: python3 -m deployment.v2.cli deploy --environment production --release '${{ steps.resolve.outputs.release }}' --archive production-before.zip --backup-receipt production-before-receipt.json
+        run: python3 -m deployment.v2.cli deploy --environment production --evidence preflight.json --release '${{ steps.resolve.outputs.release }}'
         env: *production_env
-      - name: Attempt application rollback after failed activation
-        if: failure() && steps.install.outcome == 'failure'
-        run: python3 -m deployment.v2.cli rollback --environment production --release '${{ steps.resolve.outputs.release }}' --archive production-before.zip
-        env:
-          V2_ACTIVATED: '${{ vars.V2_ACTIVATED }}'
-          V2_PRODUCTION_FTPS_HOST: '${{ secrets.LIVE_FTPS_HOST }}'
-          V2_PRODUCTION_FTPS_USER: liveposftp
-          V2_PRODUCTION_FTPS_PASSWORD: '${{ secrets.LIVE_FTPS_PASSWORD }}'
-          V2_PRODUCTION_FTPS_ROOT: /wwwroot
-          V2_PRODUCTION_SITE_URL: https://pos.loveanise.co.uk
-          V2_PRODUCTION_DATABASE: anisedatabase
-          V2_ROLLBACK_APPROVAL: ROLLBACK POS PRODUCTION

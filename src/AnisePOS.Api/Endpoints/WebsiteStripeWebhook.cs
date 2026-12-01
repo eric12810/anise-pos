@@ -35,7 +35,7 @@ public static class WebsiteStripeWebhook
     public static void MapWebsiteStripeWebhook(this IEndpointRouteBuilder app)
     {
         app.MapPost("/api/webhooks/stripe/website", async (HttpRequest request, IConfiguration config, IHostEnvironment environment,
-            AniseDbContext db, ILoggerFactory loggerFactory, CancellationToken ct) =>
+            AniseDbContext db, ILoggerFactory loggerFactory, IServiceScopeFactory scopes, CancellationToken ct) =>
         {
             var secret = config["WebsiteCheckout:StripeWebhookSecret"];
             var stripeMode = WebsiteStripeMode.From(config, environment);
@@ -66,13 +66,14 @@ public static class WebsiteStripeWebhook
                         status.GetString() == "unpaid") return Results.Ok();
                     return Results.BadRequest();
                 }
-                return await FulfilPaidSessionAsync(paid, db, loggerFactory.CreateLogger("WebsiteStripeWebhook"), ct);
+                return await FulfilPaidSessionAsync(paid, db, loggerFactory.CreateLogger("WebsiteStripeWebhook"), ct, scopes, config);
             }
         }).WithMetadata(new RequestSizeLimitAttribute(256 * 1024));
     }
 
 
-    public static async Task<IResult> FulfilPaidSessionAsync(PaidSession paid, AniseDbContext db, ILogger logger, CancellationToken ct)
+    public static async Task<IResult> FulfilPaidSessionAsync(PaidSession paid, AniseDbContext db, ILogger logger, CancellationToken ct,
+        IServiceScopeFactory? scopes = null, IConfiguration? config = null)
     {
                 await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
                 var checkout = await db.WebsiteCheckouts.SingleOrDefaultAsync(c => c.Id == paid.CheckoutId, ct);
@@ -81,7 +82,21 @@ public static class WebsiteStripeWebhook
                     logger.LogWarning("Stripe checkout did not match a saved website checkout: {CheckoutId}", paid.CheckoutId);
                     return Results.Conflict();
                 }
-                if (checkout.CompletedOrderId is not null) return Results.Ok();
+                if (checkout.CompletedOrderId is not null)
+                {
+                    await transaction.CommitAsync(ct);
+                    if (scopes is not null && config is not null)
+                    {
+                        CheckoutSnapshot? previous = null;
+                        try { previous = JsonSerializer.Deserialize<CheckoutSnapshot>(checkout.SnapshotJson, SnapshotOptions); }
+                        catch (JsonException) { /* Legacy or damaged snapshots cannot establish provenance. */ }
+                        if (previous?.AddressProvenance == AddressProvenance.WebsiteManual && previous.OrderType == OrderType.Delivery)
+                            await PostcodeDirectory.LearnAfterOrderAsync(scopes,
+                                string.Join('\n', new[] { previous.Postcode, previous.AddressLine1, previous.AddressLine2 }.Where(x => !string.IsNullOrWhiteSpace(x))),
+                                AddressProvenance.WebsiteManual, config, logger, ct);
+                    }
+                    return Results.Ok();
+                }
                 CheckoutSnapshot? snapshot;
                 try { snapshot = JsonSerializer.Deserialize<CheckoutSnapshot>(checkout.SnapshotJson, SnapshotOptions); }
                 catch (JsonException) { return Results.Problem("Saved checkout could not be processed.", statusCode: 500); }
@@ -91,9 +106,16 @@ public static class WebsiteStripeWebhook
                     snapshot.Lines.Sum(l => l.LineTotal) != snapshot.Subtotal || snapshot.DiscountTotal < 0 || snapshot.DiscountTotal > snapshot.Subtotal + snapshot.DeliveryFee || snapshot.Subtotal + snapshot.DeliveryFee - snapshot.DiscountTotal != checkout.Total)
                     return Results.Problem("Saved checkout could not be processed.", statusCode: 500);
                 var order = new Order { OrderType = snapshot.OrderType, Status = OrderStatus.Placed,
+                    AddressProvenance = snapshot.OrderType == OrderType.Delivery && snapshot.AddressProvenance == AddressProvenance.WebsiteManual ? AddressProvenance.WebsiteManual : AddressProvenance.Unknown,
                     CustomerName = snapshot.CustomerName, CustomerPhone = snapshot.CustomerPhone,
                     DeliveryAddress = snapshot.DeliveryAddress, Notes = snapshot.Notes, Subtotal = snapshot.Subtotal,
                     DeliveryFee = snapshot.DeliveryFee, DiscountTotal = snapshot.DiscountTotal, Total = snapshot.Total };
+                var association = await new CustomerManagement(db).AssociateAsync(snapshot.CustomerPhone, snapshot.CustomerName,
+                    snapshot.OrderType == OrderType.Delivery && snapshot.Postcode is not null && snapshot.AddressLine1 is not null
+                        ? string.Join('\n', new[] { snapshot.Postcode, snapshot.AddressLine1, snapshot.AddressLine2 }.Where(x => !string.IsNullOrWhiteSpace(x))) : null,
+                    snapshot.OrderType == OrderType.Delivery, true, ct: ct, websiteGuest: true, email: snapshot.CustomerEmail);
+                order.Customer = association.Customer;
+                order.CustomerAddress = association.Address;
                 foreach (var line in snapshot.Lines)
                 {
                     order.Lines.Add(new OrderLine { ProductId = line.ProductId, ProductVariantId = line.ProductVariantId,
@@ -112,13 +134,18 @@ public static class WebsiteStripeWebhook
                 if (!string.IsNullOrEmpty(snapshot.ProtectedConfirmation))
                     db.WebsiteConfirmations.Add(new WebsiteConfirmation { Order = order, ProtectedPayload = snapshot.ProtectedConfirmation });
                 checkout.CompletedOrderId = order.Id; checkout.ReconciliationError = null; checkout.UpdatedAtUtc = now;
-                await db.SaveChangesAsync(ct);
+                if (!await OrderNumbers.SaveNewOrderAsync(db, order, ct)) return Results.Problem("Could not allocate an order number. Please retry.", statusCode: 503);
                 await transaction.CommitAsync(ct);
+                if (scopes is not null && config is not null)
+                    await PostcodeDirectory.LearnAfterOrderAsync(scopes,
+                        snapshot.OrderType == OrderType.Delivery ? string.Join('\n', new[] { snapshot.Postcode, snapshot.AddressLine1, snapshot.AddressLine2 }.Where(x => !string.IsNullOrWhiteSpace(x))) : null,
+                        order.AddressProvenance, config, logger, ct);
                 return Results.Ok();
     }
 
     private sealed record CheckoutSnapshot(OrderType OrderType, string? CustomerName, string? CustomerPhone,
-        string? DeliveryAddress, decimal Subtotal, decimal DeliveryFee, decimal Total, List<SnapshotLine> Lines, string? Notes = null, string? ProtectedConfirmation = null, decimal DiscountTotal = 0, string? PromoCode = null, bool RecordPromoRedemption = false);
+        string? DeliveryAddress, decimal Subtotal, decimal DeliveryFee, decimal Total, List<SnapshotLine> Lines, string? Notes = null, string? ProtectedConfirmation = null, decimal DiscountTotal = 0, string? PromoCode = null, bool RecordPromoRedemption = false,
+        string? CustomerEmail = null, string? AddressLine1 = null, string? AddressLine2 = null, string? Postcode = null, string? AddressProvenance = null);
     private sealed record SnapshotLine(Guid? ProductId, Guid? ProductVariantId, string ProductName, string VariantName,
         decimal UnitPrice, int Quantity, decimal LineTotal, string? Notes, List<SnapshotModifier> Modifiers);
     private sealed record SnapshotModifier(Guid? ModifierId, string ModifierName, decimal PriceAdjustment);

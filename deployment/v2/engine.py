@@ -5,15 +5,15 @@ import json
 from pathlib import Path, PurePosixPath
 import secrets
 import time
-from urllib.request import urlopen
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 import zipfile
 
-from .model import SHA, package, parse_state, safe_name, state_bytes
+from .model import package, parse_state, state_bytes
 
 CURRENT = ".anise-v2-current.json"
 HEALTHY = ".anise-v2-healthy.json"
 OFFLINE = "app_offline.htm"
-LEGACY = ".anise-pos-production-deployment.json"
 
 
 def record_name(release):
@@ -25,9 +25,19 @@ def read_state(ftp, target, name):
 
 
 def verified_put(ftp, name, content):
-    ftp.put(name, content)
-    if sha256(ftp.get(name)).digest() != sha256(content).digest():
-        raise RuntimeError("FTPS download verification failed: " + name)
+    attempts = 5 if ftp.target.name == "staging" else 1
+    retry_delays = (5, 10, 20, 30)
+    for attempt in range(attempts):
+        try:
+            ftp.put(name, content)
+            if sha256(ftp.get(name)).digest() != sha256(content).digest():
+                raise RuntimeError("FTPS download verification failed: " + name)
+            return
+        except RuntimeError as error:
+            if attempt == attempts - 1 or not str(error).startswith(("FTPS operation failed (curl exit ", "FTPS download verification failed:")):
+                raise
+            print("FTPS transfer retry:", name, "attempt", attempt + 2, flush=True)
+            time.sleep(retry_delays[attempt])
 
 
 def publish_state(ftp, target, name, content):
@@ -84,21 +94,23 @@ def directory_for(ftp, target, name):
         ftp.cwd(part)
 
 
-def install_files(ftp, target, root, files, verified_existing=None, known_dirs=None):
+def install_files(ftp, target, root, files, verified_existing=None, known_dirs=None, progress=None):
     for name, digest in sorted(files.items()):
         # The caller has already downloaded and hashed every managed live file.
         if verified_existing is not None and verified_existing.get(name) == digest:
             continue
-        parent = str(PurePosixPath(name).parent)
-        if known_dirs is not None and parent in known_dirs:
+        parent = PurePosixPath(name).parent
+        if known_dirs is not None and str(parent) in known_dirs:
             ftp.cwd(str(PurePosixPath(target.root) / parent))
         else:
             directory_for(ftp, target, name)
             if known_dirs is not None:
-                known_dirs.add(parent)
+                known_dirs.add(str(parent))
         data = (Path(root) / name).read_bytes()
         if sha256(data).hexdigest() != digest:
             raise ValueError("Local artifact changed during deployment")
+        if progress is not None:
+            progress(name)
         verified_put(ftp, PurePosixPath(name).name, data)
     ftp.cwd(target.root)
 
@@ -117,6 +129,31 @@ def health(url, *, attempts=18, interval=10, opener=urlopen, sleeper=time.sleep)
         if number + 1 < attempts:
             sleeper(interval)
     raise RuntimeError("POS did not become healthy after startup grace/retries: " + last)
+
+
+def staging_health(url):
+    # Production retains the existing health window; staging can wait longer for IIS startup.
+    health(url, attempts=30, interval=10)
+
+
+def verify_maintenance(url, marker, *, attempts=12, interval=5, opener=urlopen, sleeper=time.sleep):
+    """Confirm IIS serves this release's offline file, including its HTTP 503 body."""
+    for number in range(attempts):
+        request = Request(url + "/health?maintenance=" + secrets.token_hex(8),
+                          headers={"Cache-Control": "no-store"})
+        try:
+            try:
+                response = opener(request, timeout=5)
+            except HTTPError as error:
+                response = error
+            with response:
+                if response.read(len(marker) + 1) == marker:
+                    return
+        except Exception:
+            pass
+        if number + 1 < attempts:
+            sleeper(interval)
+    raise RuntimeError("Staging did not enter verified IIS maintenance mode")
 
 
 def inspect(ftp, target):
@@ -165,7 +202,6 @@ def seed(ftp, target, root, release, *, health_check=health):
 
 def backup_current(ftp, target, destination):
     """Read-only, verified managed-file backup; caller retains it before any upload."""
-    started = time.monotonic()
     current = inspect(ftp, target)
     with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
         archive.writestr("release-state.json", state_bytes(target, current["release"], current["artifact"],
@@ -181,109 +217,10 @@ def backup_current(ftp, target, destination):
         for name, digest in current["files"].items():
             if sha256(archive.read("files/" + name)).hexdigest() != digest:
                 raise RuntimeError("Application archive checksum verification failed")
-    print(f"Application backup: {len(current['files'])} files, {time.monotonic() - started:.1f}s", flush=True)
     return current
 
 
-def legacy_files(ftp, target):
-    """Read and verify the existing production manifest without asserting health."""
-    if target.name != "production":
-        raise ValueError("Initial release is production-only")
-    ftp.cwd(target.root)
-    names = set(ftp.list())
-    if (LEGACY not in names or "web.config" not in names or OFFLINE in names
-            or any(name.startswith(".anise-v2-") or name in (LEGACY + ".pending", LEGACY + ".previous")
-                   for name in names)):
-        raise RuntimeError("Production legacy state requires manual recovery review")
-    raw = ftp.get(LEGACY)
-    if len(raw) > 1_000_000:
-        raise ValueError("Legacy manifest oversized")
-    state = json.loads(raw)
-    files = state.get("files")
-    if (state.get("version") != 1 or state.get("environment") != "production"
-            or state.get("application") != "pos.loveanise.co.uk"
-            or not isinstance(files, dict) or not files):
-        raise ValueError("Legacy manifest identity invalid")
-    for name, digest in files.items():
-        safe_name(name)
-        if not isinstance(digest, str) or not SHA.fullmatch(digest):
-            raise ValueError("Legacy manifest file digest invalid")
-    return raw, files
-
-
-def backup_legacy(ftp, target, destination):
-    """Archive exact legacy managed bytes, labelled unverified health."""
-    raw, files = legacy_files(ftp, target)
-    with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
-        archive.writestr("legacy-manifest.json", raw)
-        for name, digest in sorted(files.items()):
-            content = ftp.get(name)
-            if sha256(content).hexdigest() != digest:
-                raise RuntimeError("Live legacy file differs from manifest: " + name)
-            archive.writestr("files/" + name, content)
-    with zipfile.ZipFile(destination) as archive:
-        if (len(archive.namelist()) != len(files) + 1
-                or set(archive.namelist()) != {"legacy-manifest.json"} | {"files/" + name for name in files}):
-            raise RuntimeError("Legacy backup archive incomplete")
-        if archive.read("legacy-manifest.json") != raw or any(
-                sha256(archive.read("files/" + name)).hexdigest() != digest for name, digest in files.items()):
-            raise RuntimeError("Legacy backup archive checksum mismatch")
-    return files
-
-
-def deploy_initial(ftp, target, root, release, archive_path, *, health_check=health, sleeper=time.sleep):
-    """First V2 release from a byte-verified, archived unhealthy legacy state."""
-    files, artifact = package(root)
-    with zipfile.ZipFile(archive_path) as archive:
-        raw = archive.read("legacy-manifest.json")
-        archived = json.loads(raw)["files"]
-        if (len(archive.namelist()) != len(archived) + 1
-                or set(archive.namelist()) != {"legacy-manifest.json"} | {"files/" + name for name in archived}):
-            raise RuntimeError("Initial release archive is incomplete")
-        for name, digest in archived.items():
-            safe_name(name)
-            if not SHA.fullmatch(digest) or sha256(archive.read("files/" + name)).hexdigest() != digest:
-                raise RuntimeError("Initial release archive checksum mismatch")
-    live_raw, live_files = legacy_files(ftp, target)
-    if live_raw != raw or live_files != archived:
-        raise RuntimeError("Production legacy manifest changed after backup")
-    if set(live_files) - set(files):
-        raise RuntimeError("New artifact removes legacy managed files; compatibility review required")
-    for name, digest in live_files.items():
-        if sha256(ftp.get(name)).hexdigest() != digest:
-            raise RuntimeError("Production file changed after backup: " + name)
-    marker = b"<html><body>POS first release in progress</body></html>\n"
-    transitions = []
-    verified_put(ftp, OFFLINE, marker)
-    try:
-        sleeper(15)
-        install_files(ftp, target, root, files)
-        for phase in ("uploaded", "installed"):
-            transitions.append(phase)
-            publish_state(ftp, target, record_name(release),
-                          state_bytes(target, release, artifact, phase, files, history=transitions.copy()))
-        ftp.delete(OFFLINE)
-        health_check(target.url)
-        healthy = state_bytes(target, release, artifact, "healthy", files,
-                              history=transitions + ["healthy"])
-        publish_state(ftp, target, record_name(release), healthy)
-        publish_state(ftp, target, HEALTHY, healthy)
-        publish_state(ftp, target, CURRENT, healthy)
-        return "first V2 production release verified healthy"
-    except Exception:
-        try:
-            ftp.cwd(target.root)
-            if OFFLINE not in ftp.list():
-                verified_put(ftp, OFFLINE, marker)
-            failed = state_bytes(target, release, artifact, "failed", files,
-                                 history=transitions + ["failed"])
-            publish_state(ftp, target, record_name(release), failed)
-        except Exception:
-            pass
-        raise
-
-
-def deploy(ftp, target, root, release, *, verified_backup=None, health_check=health, sleeper=time.sleep):
+def deploy(ftp, target, root, release, *, health_check=health, sleeper=time.sleep):
     files, artifact = package(root)
     current = inspect(ftp, target)
     if current["release"] == release and current["artifact"] == artifact and current["files"] == files:
@@ -294,20 +231,15 @@ def deploy(ftp, target, root, release, *, verified_backup=None, health_check=hea
     # No implicit removal: a removed DLL may still be loaded by IIS.
     if set(current["files"]) - set(files):
         raise RuntimeError("Artifact removes managed files; explicit compatibility review required")
-    if verified_backup is None:
-        for name, digest in current["files"].items():
-            if sha256(ftp.get(name)).hexdigest() != digest:
-                raise RuntimeError("Live managed file changed since healthy baseline: " + name)
-    elif verified_backup != current:
-        raise RuntimeError("Verified backup does not match current healthy release")
+    for name, digest in current["files"].items():
+        if sha256(ftp.get(name)).hexdigest() != digest:
+            raise RuntimeError("Live managed file changed since healthy baseline: " + name)
     marker = b"<html><body>POS deployment in progress</body></html>\n"
     transitions = []
     verified_put(ftp, OFFLINE, marker)
     try:
         sleeper(15)
-        print("PRODUCTION stage: installing managed files", flush=True)
-        known_dirs = {str(PurePosixPath(name).parent) for name in current["files"]}
-        install_files(ftp, target, root, files, current["files"], known_dirs=known_dirs)
+        install_files(ftp, target, root, files, current["files"])
         uploaded = state_bytes(target, release, artifact, "uploaded", files, current["release"])
         transitions.append("uploaded")
         publish_state(ftp, target, record_name(release), uploaded)
@@ -315,11 +247,7 @@ def deploy(ftp, target, root, release, *, verified_backup=None, health_check=hea
         transitions.append("installed")
         publish_state(ftp, target, record_name(release), installed)
         ftp.delete(OFFLINE)
-        health_started = time.monotonic()
-        try:
-            health_check(target.url)
-        finally:
-            print(f"PRODUCTION health: {time.monotonic() - health_started:.1f}s", flush=True)
+        health_check(target.url)
         healthy = state_bytes(target, release, artifact, "healthy", files, current["release"], transitions + ["healthy"])
         publish_state(ftp, target, record_name(release), healthy)
         publish_state(ftp, target, HEALTHY, healthy)
@@ -337,6 +265,98 @@ def deploy(ftp, target, root, release, *, verified_backup=None, health_check=hea
         except Exception:
             pass
         raise
+
+
+def staging_deploy(ftp, target, root, release, *, health_check=staging_health,
+                   maintenance_check=verify_maintenance, sleeper=time.sleep):
+    """Fast staging install using the healthy manifest as the unchanged-file baseline."""
+    if target.name != "staging":
+        raise ValueError("Fast deployment is staging-only")
+    files, artifact = package(root)
+    current = inspect(ftp, target)
+    if current["release"] == release and current["artifact"] == artifact and current["files"] == files:
+        health_check(target.url)
+        return "already healthy"
+    if record_name(release) in ftp.list():
+        raise RuntimeError("Release ID already has history; refusing replay")
+    if set(current["files"]) - set(files):
+        raise RuntimeError("Artifact removes managed files; explicit compatibility review required")
+    changed = {name: digest for name, digest in files.items() if current["files"].get(name) != digest}
+    print(f"STAGING: {len(files)} managed, {len(changed)} changed, {len(files)-len(changed)} unchanged", flush=True)
+    marker = b"<html><body>POS deployment in progress</body></html>\n"
+    transitions = []
+    verified_put(ftp, OFFLINE, marker)
+    try:
+        maintenance_check(target.url, marker)
+        sleeper(30)
+        known_dirs = {str(PurePosixPath(name).parent) for name in current["files"]}
+        install_files(ftp, target, root, changed, known_dirs=known_dirs,
+                      progress=lambda name: print("STAGING installing:", name, flush=True))
+        uploaded = state_bytes(target, release, artifact, "uploaded", files, current["release"])
+        transitions.append("uploaded")
+        publish_state(ftp, target, record_name(release), uploaded)
+        installed = state_bytes(target, release, artifact, "installed", files, current["release"], transitions + ["installed"])
+        transitions.append("installed")
+        publish_state(ftp, target, record_name(release), installed)
+        ftp.delete(OFFLINE)
+        health_started = time.monotonic()
+        try:
+            health_check(target.url)
+        finally:
+            print(f"STAGING health: {time.monotonic() - health_started:.1f}s", flush=True)
+        healthy = state_bytes(target, release, artifact, "healthy", files, current["release"], transitions + ["healthy"])
+        publish_state(ftp, target, record_name(release), healthy)
+        publish_state(ftp, target, HEALTHY, healthy)
+        publish_state(ftp, target, CURRENT, healthy)
+        return "verified healthy"
+    except Exception:
+        try:
+            ftp.cwd(target.root)
+            if OFFLINE not in ftp.list():
+                verified_put(ftp, OFFLINE, marker)
+            failed = state_bytes(target, release, artifact, "failed", files, current["release"], transitions + ["failed"])
+            publish_state(ftp, target, record_name(release), failed)
+        except Exception:
+            pass
+        raise
+
+
+def staging_recover(ftp, target, root, expected_failed_release, *, health_check=staging_health,
+                    sleeper=time.sleep):
+    """Restore the last healthy staging artifact without a per-deploy remote archive."""
+    if target.name != "staging":
+        raise ValueError("Artifact recovery is staging-only")
+    files, artifact = package(root)
+    ftp.cwd(target.root)
+    names = set(ftp.list())
+    if OFFLINE not in names or record_name(expected_failed_release) not in names:
+        raise RuntimeError("Expected failed release and maintenance marker are absent")
+    failed = read_state(ftp, target, record_name(expected_failed_release))
+    healthy_state = read_state(ftp, target, HEALTHY)
+    current = read_state(ftp, target, CURRENT)
+    if (failed["release"] != expected_failed_release or failed["phase"] != "failed"
+            or current != healthy_state or failed["previous_healthy"] != healthy_state["release"]
+            or healthy_state["artifact"] != artifact or healthy_state["files"] != files):
+        raise RuntimeError("Recovery artifact differs from the last verified healthy release")
+    added = sorted(set(failed["files"]) - set(files))
+    for name in added:
+        if sha256(ftp.get(name)).hexdigest() != failed["files"][name]:
+            raise RuntimeError("Failed-release-only file changed; recovery refused: " + name)
+    sleeper(15)
+    install_files(ftp, target, root, files)
+    for name in added:
+        directory_for(ftp, target, name)
+        ftp.delete(PurePosixPath(name).name)
+    ftp.cwd(target.root)
+    ftp.delete(OFFLINE)
+    try:
+        health_check(target.url)
+    except Exception:
+        verified_put(ftp, OFFLINE, b"<html><body>POS recovery review required</body></html>\n")
+        raise
+    publish_state(ftp, target, CURRENT, state_bytes(target, healthy_state["release"], healthy_state["artifact"],
+                                              "healthy", files, healthy_state["previous_healthy"], healthy_state["history"]))
+    return "verified healthy after staging recovery"
 
 
 def rollback(ftp, target, archive, expected_failed_release, *, health_check=health, sleeper=time.sleep):
@@ -363,10 +383,7 @@ def rollback(ftp, target, archive, expected_failed_release, *, health_check=heal
             payloads[name] = data
     added = sorted(set(failed["files"]) - set(healthy_state["files"]))
     for name in added:
-        directory_for(ftp, target, name)
-        if PurePosixPath(name).name not in ftp.list():
-            continue  # Installation may have stopped before this new file was uploaded.
-        if sha256(ftp.get(PurePosixPath(name).name)).hexdigest() != failed["files"][name]:
+        if sha256(ftp.get(name)).hexdigest() != failed["files"][name]:
             raise RuntimeError("Failed-release-only file changed; rollback refused: " + name)
     sleeper(15)
     for name, data in sorted(payloads.items()):
@@ -374,8 +391,7 @@ def rollback(ftp, target, archive, expected_failed_release, *, health_check=heal
         verified_put(ftp, PurePosixPath(name).name, data)
     for name in added:
         directory_for(ftp, target, name)
-        if PurePosixPath(name).name in ftp.list():
-            ftp.delete(PurePosixPath(name).name)
+        ftp.delete(PurePosixPath(name).name)
     ftp.cwd(target.root)
     ftp.delete(OFFLINE)
     try:

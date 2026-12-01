@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AnisePOS.Api.Data;
+using AnisePOS.Api.Domain;
 using Microsoft.EntityFrameworkCore;
 
 namespace AnisePOS.Api.Notifications;
@@ -20,17 +21,7 @@ public static class CallerEventEndpoints
         return CryptographicOperations.FixedTimeEquals(SHA256.HashData(Encoding.UTF8.GetBytes(supplied)), SHA256.HashData(Encoding.UTF8.GetBytes(configured)));
     }
 
-    public static string? NormalizePhone(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value) || value.Trim().Equals("withheld", StringComparison.OrdinalIgnoreCase) ||
-            value.Trim().Equals("unknown", StringComparison.OrdinalIgnoreCase)) return null;
-        var compact = new string(value.Where(c => c is not (' ' or '-' or '(' or ')')).ToArray());
-        if (compact.Length < 7 || compact.Length > 21 || compact.Skip(compact[0] == '+' ? 1 : 0).Any(c => !char.IsAsciiDigit(c))) return null;
-        if (compact.StartsWith("0044")) return "0" + compact[4..].TrimStart('0');
-        if (compact.StartsWith("+44")) return "0" + compact[3..].TrimStart('0');
-        if (compact.StartsWith("00")) return "+" + compact[2..];
-        return compact;
-    }
+    public static string? NormalizePhone(string? value) => TelephoneNumbers.Normalize(value);
 
     public static bool Valid(IncomingCallerEvent? value, DateTimeOffset now) => value is not null &&
         value.EventId != Guid.Empty && (value.EventType == "incoming/ringing" ||
@@ -41,7 +32,8 @@ public static class CallerEventEndpoints
          value.CallerNumber.Equals("Unknown", StringComparison.OrdinalIgnoreCase) || NormalizePhone(value.CallerNumber) is not null);
 
     public static T? FindCustomer<T>(IEnumerable<T> candidates, string phone, Func<T, string?> getPhone) where T : class =>
-        candidates.FirstOrDefault(candidate => NormalizePhone(getPhone(candidate)) == phone);
+        candidates.Where(candidate => NormalizePhone(getPhone(candidate)) == phone).Take(2).Count() == 1
+            ? candidates.First(candidate => NormalizePhone(getPhone(candidate)) == phone) : null;
 
     public static void MapCallerEventEndpoints(this IEndpointRouteBuilder app)
     {
@@ -54,10 +46,10 @@ public static class CallerEventEndpoints
             if (normalized is null) return Results.BadRequest();
             var suffix = normalized[^7..];
             var candidates = await db.Customers.AsNoTracking().Include(c => c.Addresses)
-                .Where(c => c.Phone != null && c.Phone.Replace(" ", "").Replace("-", "").Replace("(", "").Replace(")", "").EndsWith(suffix))
+                .Where(c => !c.IsArchived && (c.NormalizedPhone == normalized || (c.NormalizedPhone == null && c.Phone != null && c.Phone.Replace(" ", "").Replace("-", "").Replace("(", "").Replace(")", "").EndsWith(suffix))))
                 .OrderByDescending(c => c.UpdatedAtUtc ?? c.CreatedAtUtc).Take(100).ToListAsync(ct);
             var customer = FindCustomer(candidates, normalized, c => c.Phone);
-            var address = customer?.Addresses.Where(a => !string.IsNullOrWhiteSpace(a.Line1))
+            var address = customer?.Addresses.Where(a => !a.IsArchived && !string.IsNullOrWhiteSpace(a.Line1))
                 .OrderByDescending(a => a.IsDefault).ThenByDescending(a => a.CreatedAtUtc).FirstOrDefault();
             var lastOrder = customer is null ? null : await db.Orders.AsNoTracking()
                 .Where(o => o.CustomerId == customer.Id).OrderByDescending(o => o.CreatedAtUtc)
@@ -87,7 +79,7 @@ public static class CallerEventEndpoints
                 // Customer.Phone is free text. Narrow candidates in SQL, then compare canonical numbers in .NET.
                 var suffix = phone.Length >= 7 ? phone[^7..] : phone;
                 var candidates = await db.Customers.AsNoTracking()
-                    .Where(c => c.Phone != null && c.Phone.Replace(" ", "").Replace("-", "").Replace("(", "").Replace(")", "").EndsWith(suffix))
+                    .Where(c => !c.IsArchived && (c.NormalizedPhone == phone || (c.NormalizedPhone == null && c.Phone != null && c.Phone.Replace(" ", "").Replace("-", "").Replace("(", "").Replace(")", "").EndsWith(suffix))))
                     .OrderByDescending(c => c.UpdatedAtUtc ?? c.CreatedAtUtc)
                     .Select(c => new { c.Id, c.FirstName, c.LastName, c.Phone }).Take(100).ToListAsync(ct);
                 var match = FindCustomer(candidates, phone, c => c.Phone);

@@ -15,10 +15,19 @@ public static class CommerceEndpoints
         var split = name.LastIndexOf(' ', Math.Min(80, name.Length - 1));
         return split < 0 ? (name, null) : (name[..split].Trim(), name[(split + 1)..].Trim());
     }
+    private static bool ValidOptionalCustomerName(string? name)
+    {
+        if (name is null) return true;
+        if (name.Any(char.IsControl)) return false;
+        name = name.Trim();
+        if (name.Length == 0) return true;
+        if (name.Length > 160) return false;
+        var parts = CustomerNameParts(name);
+        return parts.First.Length is >= 1 and <= 80 && (parts.Last?.Length ?? 0) <= 80;
+    }
     public static bool ValidSavedCustomerAddress(string? name, string? phone, string? postcode, string? line1, string? line2) =>
-        !string.IsNullOrWhiteSpace(name) && name.Trim().Length <= 160 && !name.Any(char.IsControl) &&
-        CustomerNameParts(name.Trim()) is var parts && parts.First.Length is >= 1 and <= 80 && (parts.Last?.Length ?? 0) <= 80 &&
-        !string.IsNullOrWhiteSpace(phone) && phone.Trim().Length is >= 7 and <= 30 && phone.Trim().All(c => c is >= '0' and <= '9') &&
+        ValidOptionalCustomerName(name) &&
+        !string.IsNullOrWhiteSpace(phone) && phone.Trim().Length <= 30 && TelephoneNumbers.Normalize(phone) is not null &&
         !string.IsNullOrWhiteSpace(postcode) && postcode.Trim().Length is >= 5 and <= 20 && !postcode.Any(char.IsControl) &&
         !string.IsNullOrWhiteSpace(line1) && line1.Trim().Length <= 150 && !line1.Any(char.IsControl) &&
         (line2?.Trim().Length ?? 0) <= 150 && (line2 is null || !line2.Any(char.IsControl));
@@ -354,7 +363,7 @@ public static class CommerceEndpoints
             if (to.HasValue) ordersQuery = ordersQuery.Where(o => o.CreatedAtUtc < to.Value);
 
             var totalCount = await ordersQuery.CountAsync();
-            var items = await ordersQuery.OrderByDescending(o => o.CreatedAtUtc).ThenByDescending(o => o.OrderNumber)
+            var items = await ordersQuery.OrderByDescending(o => o.CreatedAtUtc).ThenByDescending(o => o.Id)
                 .Skip((page - 1) * pageSize).Take(pageSize)
                 .Select(o => new OrderHistoryItemResponse(o.OrderNumber, o.CreatedAtUtc, o.OrderType, o.Status,
                     o.CustomerName, o.CustomerPhone, o.Total, o.Lines.Sum(l => l.Quantity),
@@ -368,7 +377,8 @@ public static class CommerceEndpoints
             return Results.Ok(new OrderHistoryResponse(items, page, pageSize, totalCount));
         });
 
-        orders.MapPost("", async (CreateOrderRequest request, AniseDbContext db, ClaimsPrincipal staff) =>
+        orders.MapPost("", async (CreateOrderRequest request, AniseDbContext db, ClaimsPrincipal staff,
+            IServiceScopeFactory scopes, IConfiguration config, ILoggerFactory loggerFactory) =>
         {
             if (request.Lines.Count == 0 || request.Lines.Any(line => line.Quantity < 1))
                 return Results.ValidationProblem(new Dictionary<string, string[]> { ["lines"] = ["An order needs at least one line with a positive quantity."] });
@@ -376,13 +386,20 @@ public static class CommerceEndpoints
                 return Results.ValidationProblem(new Dictionary<string, string[]> { ["paymentMethod"] = ["Choose Cash, SumUp, Card or Stripe."] });
             if (!ValidPosEstimate(request.OrderType, request.EstimatedMinutes))
                 return Results.ValidationProblem(new Dictionary<string, string[]> { ["estimatedMinutes"] = ["Choose a valid estimate in 5-minute increments."] });
+            if (request.OrderType != OrderType.Delivery && request.CustomerAddressId.HasValue)
+                return Invalid("customerAddressId", "Collection orders cannot select a delivery address.");
+            if (request.CustomerAddressId.HasValue && !request.CustomerId.HasValue)
+                return Invalid("customerAddressId", "Select a customer for this address.");
+            if (request.DeliveryInstructions?.Length > 500)
+                return Invalid("deliveryInstructions", "Delivery instructions must be 500 characters or fewer.");
 
             var variantIds = request.Lines.Select(line => line.VariantId).Distinct().ToList();
             var variants = await db.ProductVariants.Include(variant => variant.Product).ThenInclude(product => product.ModifierGroups).ThenInclude(link => link.ModifierGroup).ThenInclude(group => group.Modifiers)
                 .Where(variant => variantIds.Contains(variant.Id) && variant.IsAvailable && variant.Product.IsAvailable && variant.Product.Categories.Any(category => category.IsAvailable)).ToDictionaryAsync(variant => variant.Id);
             if (variants.Count != variantIds.Count) return Results.ValidationProblem(new Dictionary<string, string[]> { ["lines"] = ["One or more selected variants are unavailable."] });
 
-            var order = new Order { CustomerId = request.CustomerId, OrderType = request.OrderType, CustomerName = request.CustomerName?.Trim(), CustomerPhone = request.CustomerPhone?.Trim(), Notes = request.Notes?.Trim(), DeliveryAddress = request.DeliveryAddress?.Trim() };
+            var order = new Order { OrderType = request.OrderType, CustomerName = request.CustomerName?.Trim(), CustomerPhone = request.CustomerPhone?.Trim(), Notes = request.Notes?.Trim(), DeliveryAddress = request.DeliveryAddress?.Trim(),
+                AddressProvenance = request.OrderType == OrderType.Delivery ? request.CustomerAddressId.HasValue ? AddressProvenance.SavedAddress : AddressProvenance.ForPos(request.AddressProvenance) : null };
             if (request.EstimatedMinutes is int estimate) order.EstimatedAtUtc = DateTimeOffset.UtcNow.AddMinutes(estimate);
             foreach (var requestLine in request.Lines)
             {
@@ -409,6 +426,32 @@ public static class CommerceEndpoints
             order.Total = order.Subtotal + order.DeliveryFee + order.CustomFee;
             order.Payments.Add(new Payment { Method = request.PaymentMethod, Status = PaymentStatus.Pending, Amount = order.Total });
             await using var tx = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+            if (request.CustomerAddressId is Guid addressId)
+            {
+                if (!CustomerManagement.TryParseAddress(order.DeliveryAddress, out var submitted))
+                    return Invalid("deliveryAddress", "The selected saved address does not match the delivery address.");
+                var selected = await db.CustomerAddresses.AsNoTracking().SingleOrDefaultAsync(a => a.Id == addressId && !a.IsArchived && !a.Customer.IsArchived);
+                if (selected is null || selected.CustomerId != request.CustomerId ||
+                    AddressKeys.Create(selected.Line1, selected.Line2, selected.City, selected.Postcode) != AddressKeys.Create(submitted.Line1, submitted.Line2, "", submitted.Postcode))
+                    return Invalid("customerAddressId", "The selected saved address is unavailable or does not match this customer and delivery address.");
+            }
+            var association = await new CustomerManagement(db).AssociateAsync(order.CustomerPhone, order.CustomerName,
+                order.DeliveryAddress, order.OrderType == OrderType.Delivery, true, request.CustomerId);
+            if (request.CustomerId.HasValue && association.Customer?.Id != request.CustomerId)
+                return Invalid("customerId", "The selected customer is unavailable or does not match this telephone number.");
+            if (association.Customer is not null)
+            {
+                order.Customer = association.Customer;
+                if (association.Address is not null)
+                {
+                    order.CustomerAddress = association.Address;
+                    order.DeliveryInstructions = request.DeliveryInstructions?.Trim() ?? association.Address.DeliveryInstructions;
+                    if (db.Entry(association.Address).State == EntityState.Added)
+                        association.Address.DeliveryInstructions = request.DeliveryInstructions?.Trim();
+                }
+            }
+            if (order.OrderType == OrderType.Delivery && association.Address is null)
+                order.DeliveryInstructions = request.DeliveryInstructions?.Trim();
             var startPreparing = !await db.Orders.AnyAsync(o => o.Status == OrderStatus.Preparing);
             if (startPreparing) order.Status = OrderStatus.Preparing;
             order.StatusHistory.Add(new OrderStatusHistory { Status = OrderStatus.Draft,
@@ -419,56 +462,81 @@ public static class CommerceEndpoints
                     Note = "Started preparing because the preparation queue was empty",
                     ChangedBy = staff.FindFirstValue(ClaimTypes.NameIdentifier) });
             db.Orders.Add(order);
-            await db.SaveChangesAsync();
+            if (!await OrderNumbers.SaveNewOrderAsync(db, order)) return Results.Problem("Could not allocate an order number. Please try again.", statusCode: 503);
             await tx.CommitAsync();
+            await PostcodeDirectory.LearnAfterOrderAsync(scopes, order.DeliveryAddress, order.AddressProvenance,
+                config, loggerFactory.CreateLogger("PostcodeDirectory"));
             return Results.Created($"/api/orders/{order.OrderNumber}", new CreateOrderResponse(order.OrderNumber, order.Status, order.Total));
         });
 
         orders.MapPost("/customer-address", async (SaveCustomerAddressRequest request, AniseDbContext db) =>
         {
             if (!ValidSavedCustomerAddress(request.Name, request.Phone, request.Postcode, request.AddressLine1, request.AddressLine2))
-                return Results.ValidationProblem(new Dictionary<string, string[]> { ["customerAddress"] = ["Enter a name, a 7–30 digit phone number, a postcode and address line 1. Check field lengths."] });
-            var name = request.Name.Trim();
-            var phone = request.Phone.Trim();
-            var postcode = request.Postcode.Trim().ToUpperInvariant();
-            var line1 = request.AddressLine1.Trim();
-            var line2 = string.IsNullOrWhiteSpace(request.AddressLine2) ? null : request.AddressLine2.Trim();
-            var customer = await db.Customers.Include(c => c.Addresses)
-                .Where(c => c.Phone == phone).OrderBy(c => c.CreatedAtUtc).FirstOrDefaultAsync();
-            if (customer is null) { customer = new Customer { Phone = phone }; db.Customers.Add(customer); }
-            (customer.FirstName, customer.LastName) = CustomerNameParts(name);
-            customer.UpdatedAtUtc = DateTimeOffset.UtcNow;
-            var address = customer.Addresses.FirstOrDefault(a =>
-                string.Equals(a.Postcode?.Trim(), postcode, StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(a.Line1.Trim(), line1, StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(a.Line2?.Trim() ?? "", line2 ?? "", StringComparison.OrdinalIgnoreCase));
-            if (address is null) { address = new CustomerAddress { Customer = customer, Label = "Address" }; customer.Addresses.Add(address); }
-            foreach (var saved in customer.Addresses) saved.IsDefault = saved == address;
-            address.Line1 = line1; address.Line2 = line2; address.Postcode = postcode;
-            address.UpdatedAtUtc = DateTimeOffset.UtcNow;
+                return Results.ValidationProblem(new Dictionary<string, string[]> { ["customerAddress"] = ["Enter a valid phone number, postcode and address line 1. Check field lengths."] });
+            var addressText = string.Join("\n", new[] { request.Postcode, request.AddressLine1, request.AddressLine2 }
+                .Where(part => !string.IsNullOrWhiteSpace(part)));
+            if (!CustomerManagement.TryParseAddress(addressText, out _))
+                return Invalid("customerAddress", "Enter a complete UK postcode and address.");
+            await using var addressTx = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+            var result = await new CustomerManagement(db).AssociateAsync(request.Phone, request.Name, addressText, true, false, request.CustomerId);
+            if (request.CustomerId.HasValue && result.Customer?.Id != request.CustomerId)
+                return Invalid("customerId", "The selected customer does not match this telephone number.");
+            if (result.Match == CustomerMatch.Ambiguous)
+                return Results.Conflict(new { message = "More than one customer has this phone number. Select a customer before saving an address." });
+            if (result.Customer is null || result.Address is null)
+                return Invalid("customerAddress", "Enter a valid phone number and address.");
+            if (request.DeliveryInstructions?.Length > 500)
+                return Invalid("deliveryInstructions", "Delivery instructions must be 500 characters or fewer.");
+            if (db.Entry(result.Address).State == EntityState.Added)
+                result.Address.DeliveryInstructions = request.DeliveryInstructions?.Trim();
             await db.SaveChangesAsync();
-            return Results.Ok(new { message = "Customer address saved.", customerId = customer.Id, addressId = address.Id });
+            await addressTx.CommitAsync();
+            return Results.Ok(new { message = "Customer address saved.", customerId = result.Customer.Id, addressId = result.Address.Id });
         });
 
-        orders.MapGet("/address-by-phone", async (string phone, AniseDbContext db) =>
+        orders.MapGet("/address-by-phone", async (string phone, Guid? customerId, AniseDbContext db) =>
         {
-            var compactPhone = phone.Trim().Replace(" ", "").Replace("-", "").Replace("(", "").Replace(")", "");
-            if (compactPhone.Length < 7) return Results.NotFound();
-            var customer = await db.Customers.AsNoTracking().Include(c => c.Addresses)
-                .Where(c => c.Phone != null && c.Phone.Replace(" ", "").Replace("-", "").Replace("(", "").Replace(")", "") == compactPhone)
-                .OrderByDescending(c => c.UpdatedAtUtc ?? c.CreatedAtUtc).FirstOrDefaultAsync();
-            var savedAddress = customer?.Addresses.Where(a => !string.IsNullOrWhiteSpace(a.Line1) && !string.IsNullOrWhiteSpace(a.Postcode))
-                .OrderByDescending(a => a.IsDefault).ThenByDescending(a => a.CreatedAtUtc).FirstOrDefault();
+            var normalizedPhone = TelephoneNumbers.Normalize(phone);
+            if (normalizedPhone is null) return Results.NotFound();
+            var lookupSuffix = normalizedPhone[^7..];
+            var compactPhone = new string(phone.Where(char.IsAsciiDigit).ToArray());
+            var candidates = await db.Customers.AsNoTracking().Include(c => c.Addresses)
+                .Where(c => !c.IsArchived && (c.NormalizedPhone == normalizedPhone ||
+                    (c.NormalizedPhone == null && c.Phone != null && c.Phone.Replace(" ", "").Replace("-", "").Replace("(", "").Replace(")", "").EndsWith(lookupSuffix))))
+                .OrderByDescending(c => c.UpdatedAtUtc ?? c.CreatedAtUtc).ToListAsync();
+            var matchingCustomers = candidates.Where(c => c.NormalizedPhone == normalizedPhone || TelephoneNumbers.Normalize(c.Phone) == normalizedPhone).ToList();
+            if (customerId.HasValue && matchingCustomers.All(c => c.Id != customerId.Value)) return Results.NotFound();
+            if (matchingCustomers.Count > 1 && !customerId.HasValue) return Results.Ok(new { ambiguous = true, customers = matchingCustomers.Select(c => new { customerId = c.Id, customerName = string.Join(" ", new[] { c.FirstName, c.LastName }.Where(part => !string.IsNullOrWhiteSpace(part))), phone = c.Phone }) });
+            var customer = customerId.HasValue ? matchingCustomers.Single(c => c.Id == customerId.Value) : matchingCustomers.SingleOrDefault();
+            var savedAddress = customer?.Addresses.Where(a => !a.IsArchived && !string.IsNullOrWhiteSpace(a.Line1) && !string.IsNullOrWhiteSpace(a.Postcode))
+                .OrderByDescending(a => a.LastUsedAtUtc).ThenByDescending(a => a.IsDefault).ThenByDescending(a => a.CreatedAtUtc).FirstOrDefault();
             if (savedAddress is not null)
                 return Results.Ok(new { customerName = string.Join(" ", new[] { customer!.FirstName, customer.LastName }.Where(part => !string.IsNullOrWhiteSpace(part))),
+                    customerId = customer.Id, phone = customer.Phone,
+                    addresses = customer.Addresses.Where(a => !a.IsArchived && !string.IsNullOrWhiteSpace(a.Line1) && !string.IsNullOrWhiteSpace(a.Postcode))
+                        .OrderByDescending(a => a.LastUsedAtUtc).ThenByDescending(a => a.IsDefault).ThenByDescending(a => a.CreatedAtUtc)
+                        .Select(a => new { addressId = a.Id, a.Label, a.Line1, a.Line2, a.City, a.Postcode, a.DeliveryInstructions, a.IsDefault, a.LastUsedAtUtc }),
                     deliveryAddress = string.Join("\n", new[] { savedAddress.Postcode, savedAddress.Line1, savedAddress.Line2 }.Where(part => !string.IsNullOrWhiteSpace(part))) });
-            var match = await db.Orders.AsNoTracking()
-                .Where(o => o.OrderType == OrderType.Delivery && o.CustomerPhone != null && o.DeliveryAddress != null && o.DeliveryAddress != ""
-                    && o.CustomerPhone.Replace(" ", "").Replace("-", "").Replace("(", "").Replace(")", "") == compactPhone)
+            if (customer is not null)
+                return Results.Ok(new { customerId = customer.Id, customerName = string.Join(" ", new[] { customer.FirstName, customer.LastName }.Where(part => !string.IsNullOrWhiteSpace(part))), phone = customer.Phone, addresses = Array.Empty<object>() });
+            var archivedCandidates = await db.Customers.AsNoTracking().Where(c => c.IsArchived &&
+                (c.NormalizedPhone == normalizedPhone || (c.NormalizedPhone == null && c.Phone != null &&
+                    c.Phone.Replace(" ", "").Replace("-", "").Replace("(", "").Replace(")", "").EndsWith(lookupSuffix))))
+                .Select(c => new { c.Phone, c.NormalizedPhone }).ToListAsync();
+            if (archivedCandidates.Any(c => c.NormalizedPhone == normalizedPhone || TelephoneNumbers.Normalize(c.Phone) == normalizedPhone))
+                return Results.NotFound();
+            var historical = await db.Orders.AsNoTracking()
+                .Where(o => o.CustomerId == null && o.OrderType == OrderType.Delivery && o.CustomerPhone != null && o.DeliveryAddress != null && o.DeliveryAddress != ""
+                    && (o.CustomerPhone.Replace(" ", "").Replace("-", "").Replace("(", "").Replace(")", "") == compactPhone ||
+                        o.CustomerPhone.Replace(" ", "").Replace("-", "").Replace("(", "").Replace(")", "").EndsWith(lookupSuffix)))
                 .OrderByDescending(o => o.CreatedAtUtc)
-                .Select(o => new { o.CustomerName, o.DeliveryAddress })
-                .FirstOrDefaultAsync();
-            return match is null ? Results.NotFound() : Results.Ok(match);
+                .Select(o => new { o.CustomerName, o.CustomerPhone, o.DeliveryAddress, o.CustomerId })
+                .ToListAsync();
+            var matches = historical.Where(o => TelephoneNumbers.Normalize(o.CustomerPhone) == normalizedPhone &&
+                (customer is null || o.CustomerId is null || o.CustomerId == customer.Id)).ToList();
+            if (matches.Count == 0 || matches.Select(o => o.CustomerName?.Trim().ToUpperInvariant()).Distinct().Take(2).Count() > 1)
+                return Results.NotFound();
+            return Results.Ok(new { matches[0].CustomerName, matches[0].DeliveryAddress });
         });
 
         orders.MapGet("/google-maps-config", (IConfiguration configuration) =>
@@ -635,8 +703,8 @@ public sealed record UpdateProductRequest(Guid CategoryId, string Name, string? 
 public sealed record UpdateVariantRequest(string Name, decimal Price, bool IsAvailable);
 public sealed record UpdateModifierGroupRequest(string Name, int MinimumSelections, int MaximumSelections);
 public sealed record UpdateModifierRequest(string Name, decimal PriceAdjustment, bool IsAvailable);
-public sealed record CreateOrderRequest(Guid? CustomerId, OrderType OrderType, PaymentMethod PaymentMethod, string? CustomerName, string? CustomerPhone, string? Notes, string? DeliveryAddress, decimal DeliveryFee, string? CustomFeeDescription, decimal CustomFee, string? Source, List<CreateOrderLineRequest> Lines, int? EstimatedMinutes = null);
-public sealed record SaveCustomerAddressRequest(string Name, string Phone, string Postcode, string AddressLine1, string? AddressLine2);
+public sealed record CreateOrderRequest(Guid? CustomerId, OrderType OrderType, PaymentMethod PaymentMethod, string? CustomerName, string? CustomerPhone, string? Notes, string? DeliveryAddress, decimal DeliveryFee, string? CustomFeeDescription, decimal CustomFee, string? Source, List<CreateOrderLineRequest> Lines, int? EstimatedMinutes = null, Guid? CustomerAddressId = null, string? DeliveryInstructions = null, string? AddressProvenance = null);
+public sealed record SaveCustomerAddressRequest(string Name, string Phone, string Postcode, string AddressLine1, string? AddressLine2, Guid? CustomerId = null, string? DeliveryInstructions = null);
 public sealed record CreateOrderLineRequest(Guid VariantId, int Quantity, List<Guid> ModifierIds, string? Notes = null);
 public sealed record MenuCategoryResponse(Guid Id, string Name, string Slug, List<MenuProductResponse> Products);
 public sealed record MenuProductResponse(Guid Id, string Name, string Slug, string? Description, bool IsVegan, string? VeganSection, string? ChineseName, string? ImageUrl, List<MenuVariantResponse> Variants, List<MenuModifierGroupResponse> ModifierGroups);

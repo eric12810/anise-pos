@@ -9,9 +9,19 @@ using Microsoft.AspNetCore.Cors.Infrastructure;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Configuration;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Metadata;
 using System.Security.Cryptography;
 using System.Text.Json;
 using WebPush;
+
+for (var i = 0; i < 10000; i++)
+{
+    var number = OrderNumbers.Generate();
+    if (number is < 100000 or > 999999 || number.ToString().Length != 6)
+        throw new Exception("Random order number is outside the six-digit range.");
+}
+if (OrderNumbers.MaximumAttempts < 2) throw new Exception("Order number collisions must be retried.");
+Console.WriteLine("Passed random order number range checks.");
 
 // Run the production-only EF schema mapping without opening a SQL connection.
 var callerNow = DateTimeOffset.UtcNow;
@@ -19,19 +29,35 @@ var callerId = Guid.NewGuid();
 if (!CallerEventEndpoints.Authorized(new string('s', 40), new string('s', 40)) ||
     CallerEventEndpoints.Authorized("wrong", new string('s', 40)) ||
     CallerEventEndpoints.Authorized(null, new string('s', 40)) ||
-    CallerEventEndpoints.NormalizePhone("+44 (0)7123 456789") != "07123456789" ||
-    CallerEventEndpoints.NormalizePhone("0044 7123 456789") != "07123456789" ||
-    CallerEventEndpoints.NormalizePhone("07123 456789") != "07123456789" ||
+    CallerEventEndpoints.NormalizePhone("+44 (0)7123 456789") != "+447123456789" ||
+    CallerEventEndpoints.NormalizePhone("0044 7123 456789") != "+447123456789" ||
+    CallerEventEndpoints.NormalizePhone("07123 456789") != "+447123456789" ||
     CallerEventEndpoints.NormalizePhone("+33123456789") != "+33123456789" ||
     CallerEventEndpoints.NormalizePhone("Withheld") is not null ||
-    CallerEventEndpoints.FindCustomer(new[] { new Customer { Phone = "07123456789" }, new Customer { Phone = "02079460123" } }, "07123456789", c => c.Phone)?.Phone != "07123456789" ||
-    CallerEventEndpoints.FindCustomer(new[] { new Customer { Phone = "02079460123" } }, "07123456789", c => c.Phone) is not null ||
+    CallerEventEndpoints.FindCustomer(new[] { new Customer { Phone = "07123456789" }, new Customer { Phone = "02079460123" } }, "+447123456789", c => c.Phone)?.Phone != "07123456789" ||
+    CallerEventEndpoints.FindCustomer(new[] { new Customer { Phone = "07123456789" }, new Customer { Phone = "+447123456789" } }, "+447123456789", c => c.Phone) is not null ||
+    CallerEventEndpoints.FindCustomer(new[] { new Customer { Phone = "02079460123" } }, "+447123456789", c => c.Phone) is not null ||
     !CallerEventEndpoints.Valid(new(callerId, "Withheld", callerNow, "incoming/ringing"), callerNow) ||
     !CallerEventEndpoints.Valid(new(Guid.NewGuid(), "Withheld", callerNow, "incoming/answered", callerId), callerNow) ||
     CallerEventEndpoints.Valid(new(Guid.NewGuid(), "Withheld", callerNow, "incoming/answered"), callerNow) ||
     CallerEventEndpoints.Valid(new(callerId, "07123456789", callerNow.AddMinutes(-3), "incoming/ringing"), callerNow))
     throw new Exception("Caller authentication, telephone or timestamp checks failed.");
 Console.WriteLine("Passed caller event authentication, customer lookup, telephone and timestamp checks.");
+var equivalentUk = new[] { "07700 900123", "07700900123", "+44 7700 900123", "0044 7700 900123", "07700-900123", "(07700) 900123" };
+if (equivalentUk.Any(x => TelephoneNumbers.Normalize(x) != "+447700900123") ||
+    TelephoneNumbers.Normalize("020 7946 0123") != "+442079460123" ||
+    TelephoneNumbers.Normalize("+33 1 23 45 67 89") != "+33123456789" ||
+    TelephoneNumbers.Normalize("07700 900") is not null ||
+    TelephoneNumbers.Normalize("07700abc123") is not null ||
+    TelephoneNumbers.Normalize(null) is not null ||
+    TelephoneNumbers.Normalize(" ") is not null)
+    throw new Exception("Canonical telephone normalisation failed.");
+if (AddressKeys.Create(" Flat  1 ", " High  Street ", " London ", "NW1 8ET") !=
+    AddressKeys.Create("flat 1", "high street", "london", "NW18ET") ||
+    AddressKeys.Create("Flat 2", "High Street", "London", "NW1 8ET") ==
+    AddressKeys.Create("Flat 1", "High Street", "London", "NW1 8ET"))
+    throw new Exception("Address comparison key failed.");
+Console.WriteLine("Passed canonical telephone and address comparison checks.");
 using (var streamPayload = JsonDocument.Parse(CallerEventEndpoints.SerializeStreamNotification(
     new CallerNotification(callerId, callerNow, "07123456789", null, null, callerId, "ringing"))))
 {
@@ -63,11 +89,37 @@ using (var model = new AniseDbContext(new DbContextOptionsBuilder<AniseDbContext
         !columns.Contains("dbo.Refunds.Id"))
         throw new Exception("Production EF schema mapping returned missing or malformed column names.");
     Console.WriteLine($"Passed production EF schema mapping for {columns.Length} columns without SQL access.");
+    var customer = model.Model.FindEntityType(typeof(Customer))!;
+    var address = model.Model.FindEntityType(typeof(CustomerAddress))!;
+    var order = model.Model.FindEntityType(typeof(Order))!;
+    if (!customer.GetIndexes().Any(x => x.Properties.Select(p => p.Name).SequenceEqual([nameof(Customer.NormalizedPhone)]) && !x.IsUnique) ||
+        !address.GetIndexes().Any(x => x.IsUnique && x.GetFilter() == "[IsArchived] = 0" && x.Properties.Select(p => p.Name).SequenceEqual([nameof(CustomerAddress.CustomerId), nameof(CustomerAddress.AddressKey)])) ||
+        !address.GetIndexes().Any(x => x.IsUnique && x.GetFilter() == "[IsDefault] = 1 AND [IsArchived] = 0") ||
+        customer.FindProperty(nameof(Customer.UpdatedAtUtc))?.IsConcurrencyToken != true ||
+        address.FindProperty(nameof(CustomerAddress.UpdatedAtUtc))?.IsConcurrencyToken != true ||
+        order.FindProperty(nameof(Order.CustomerAddressId))?.IsNullable != true ||
+        order.GetForeignKeys().First(x => x.Properties.Any(p => p.Name == nameof(Order.CustomerAddressId))).DeleteBehavior != DeleteBehavior.Restrict)
+        throw new Exception("Customer/address model constraints or nullable order relationship failed.");
+    var historical = new Order { CustomerName = "Original", CustomerPhone = "07700 900123", DeliveryAddress = "Flat 1", DeliveryInstructions = "Blue door" };
+    var saved = new CustomerAddress { Line1 = "Flat 1", DeliveryInstructions = "Old door" };
+    historical.CustomerAddress = saved;
+    saved.Line1 = "Flat 2";
+    saved.DeliveryInstructions = "New door";
+    saved.IsArchived = true;
+    if (historical.CustomerName != "Original" || historical.DeliveryAddress != "Flat 1" || historical.DeliveryInstructions != "Blue door")
+        throw new Exception("Order snapshots changed with saved address edits.");
+    var walkIn = new Order { OrderType = OrderType.Collection };
+    if (walkIn.CustomerId is not null || walkIn.CustomerAddressId is not null)
+        throw new Exception("Anonymous walk-in must not need customer records.");
+    Console.WriteLine("Passed customer/address constraints and historical order snapshot checks.");
 }
 
 var day1 = new DateTimeOffset(2026, 11, 12, 0, 0, 0, TimeSpan.Zero);
 if (!CommerceEndpoints.ValidSavedCustomerAddress("Jane Smith", "07123456789", "NW1 8ET", "10 High Street", "Flat 2") ||
-    CommerceEndpoints.ValidSavedCustomerAddress("", "07123456789", "NW1 8ET", "10 High Street", null) ||
+    !CommerceEndpoints.ValidSavedCustomerAddress("", "07123456789", "NW1 8ET", "10 High Street", null) ||
+    !CommerceEndpoints.ValidSavedCustomerAddress(null, "07123456789", "NW1 8ET", "10 High Street", null) ||
+    CommerceEndpoints.ValidSavedCustomerAddress("Jane Smith", "", "NW1 8ET", "10 High Street", null) ||
+    CommerceEndpoints.ValidSavedCustomerAddress("Jane\nSmith", "07123456789", "NW1 8ET", "10 High Street", null) ||
     CommerceEndpoints.ValidSavedCustomerAddress("Jane Smith", "123", "NW1 8ET", "10 High Street", null) ||
     CommerceEndpoints.ValidSavedCustomerAddress("Jane Smith", "07123abc789", "NW1 8ET", "10 High Street", null) ||
     CommerceEndpoints.ValidSavedCustomerAddress("Jane Smith", "07123456789", "", "10 High Street", null) ||
@@ -75,6 +127,31 @@ if (!CommerceEndpoints.ValidSavedCustomerAddress("Jane Smith", "07123456789", "N
     CommerceEndpoints.ValidSavedCustomerAddress(new string('A', 81), "07123456789", "NW1 8ET", "10 High Street", null))
     throw new Exception("Saved customer address validation checks failed.");
 Console.WriteLine("Passed saved customer address validation checks.");
+if (!CustomerManagement.TryParseAddress("nw1 8et\nFlat 1\nHigh Street", out var parsed) ||
+    parsed.Postcode != "NW1 8ET" || parsed.Line1 != "Flat 1" || parsed.Line2 != "High Street" ||
+    !CustomerManagement.TryParseAddress("NW1 8ET\nFlat 2\nHigh Street", out var otherFlat) ||
+    AddressKeys.Create(parsed.Line1, parsed.Line2, "", parsed.Postcode) == AddressKeys.Create(otherFlat.Line1, otherFlat.Line2, "", otherFlat.Postcode) ||
+    CustomerManagement.TryParseAddress("bad\nFlat 1\nHigh Street", out _) ||
+    CustomerManagement.TryParseAddress("NW1 8ET\n", out _))
+    throw new Exception("Automatic address comparison checks failed.");
+Console.WriteLine("Passed automatic address comparison checks.");
+if (new[] { "NW1 7AA", "nw1 7aa", "NW17AA", " NW1 7AA " }.Any(x => PostcodeDirectory.FormatPostcode(x) != "NW1 7AA") ||
+    PostcodeDirectory.FormatPostcode("NW1") is not null || PostcodeDirectory.FormatPostcode("NW1 7A!") is not null ||
+    PostcodeDirectory.NormalizeStreet("  High   Street ")?.Key != PostcodeDirectory.NormalizeStreet("high street")?.Key ||
+    PostcodeDirectory.NormalizeStreet("High St.")?.Key == PostcodeDirectory.NormalizeStreet("High Street")?.Key ||
+    PostcodeDirectory.NormalizeStreet("Flat 2") is not null ||
+    !PostcodeDirectory.TryCandidate("nw1 7aa\nFlat 2\nHigh Street", out var directoryCandidate) ||
+    directoryCandidate.Postcode != "NW1 7AA" || directoryCandidate.Street != "High Street" ||
+    !PostcodeDirectory.TryCandidate("Flat 2, High Street, NW1 7AA", out var websiteCandidate) ||
+    websiteCandidate.Key != directoryCandidate.Key ||
+    PostcodeDirectory.TryCandidate("NW1 7AA\nFlat 2", out _) ||
+    AddressProvenance.CanLearn(AddressProvenance.GooglePlaces) ||
+    AddressProvenance.CanLearn(AddressProvenance.LocalSuggestion) ||
+    AddressProvenance.CanLearn(AddressProvenance.Unknown) ||
+    !AddressProvenance.CanLearn(AddressProvenance.TelephoneManual) ||
+    !AddressProvenance.CanLearn(AddressProvenance.WebsiteManual))
+    throw new Exception("Postcode directory normalisation and provenance checks failed.");
+Console.WriteLine("Passed postcode directory normalisation and provenance checks.");
 var day2 = day1.AddDays(1);
 var confirmedPayment = ReportEndpoints.IsConfirmedPayment.Compile();
 if (confirmedPayment(new Payment { Status = PaymentStatus.Pending, PaidAtUtc = day1, Amount = 99m }) ||
@@ -123,6 +200,17 @@ if (splitReport.CardSales != 65m || splitReport.OtherCardSales != 15m ||
     splitReport.SumUpSales != 20m || splitReport.StripeSales != 30m || splitReport.NetPaidTakings != 65m)
     throw new Exception("Split card payment reporting checks failed.");
 Console.WriteLine("Passed payment-date, refund-date, cancelled order, partial refund and unpaid-order reporting checks.");
+var endOfDay = ReportEndpoints.CalculateEndOfDay(
+    [new(PaymentMethod.Stripe, "StripeCheckout", 40m), new(PaymentMethod.Cash, "WebsiteCash", 15m),
+     new(PaymentMethod.Cash, null, 20m), new(PaymentMethod.SumUp, null, 30m),
+     new(PaymentMethod.Card, null, 10m), new(PaymentMethod.Stripe, "Stripe", 25m)],
+    [new(PaymentMethod.Stripe, "StripeCheckout", 5m), new(PaymentMethod.Cash, "WebsiteCash", 2m),
+     new(PaymentMethod.Cash, null, 3m), new(PaymentMethod.SumUp, null, 4m),
+     new(PaymentMethod.Card, null, 1m), new(PaymentMethod.Stripe, "Stripe", 6m)]);
+if (endOfDay.WebsiteCard != 35m || endOfDay.WebsiteCash != 13m || endOfDay.PosCash != 17m ||
+    endOfDay.SumUp != 26m || endOfDay.PosCard != 9m || endOfDay.RecordedPosStripe != 19m)
+    throw new Exception("End-of-day source or refund allocation failed.");
+Console.WriteLine("Passed end-of-day channel and refund allocation checks.");
 
 var corsOptions = new CorsOptions();
 WebsiteCors.Configure(corsOptions);
@@ -147,8 +235,8 @@ Console.WriteLine("Passed website CORS origin, method, header and unsupported-or
 
 
 if (PromoCodes.NormalizePhone("07123 456789") != PromoCodes.NormalizePhone("+44 7123 456789") ||
-    PromoCodes.NormalizePhone("0044 7123 456789") != "07123456789" ||
-    PromoCodes.NormalizePhone("+44 (0)7123 456789") != "07123456789" ||
+    PromoCodes.NormalizePhone("0044 7123 456789") != "+447123456789" ||
+    PromoCodes.NormalizePhone("+44 (0)7123 456789") != "+447123456789" ||
     PromoCodes.NormalizePhone("020 7916 4976") != 
     PromoCodes.NormalizePhone("+44 20 7916 4976"))
     throw new Exception("Promo phone normalization failed.");

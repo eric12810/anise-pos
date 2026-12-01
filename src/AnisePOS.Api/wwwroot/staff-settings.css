@@ -1,0 +1,37 @@
+#staff-management *{box-sizing:border-box}
+#staff-management a{color:#2c6447}
+#staff-management .panel{background:#fff;border:1px solid #dbe2d9;border-radius:10px;padding:19px;margin-bottom:16px}
+#staff-management h2{font-size:20px;margin:0 0 13px}
+#staff-management .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+#staff-management label{display:grid;gap:5px;font-size:13px;font-weight:700}
+#staff-management input,#staff-management select,#staff-management button{min-height:42px;border:1px solid #bdcdbf;border-radius:7px;background:#fff;color:#20352a;font:inherit;padding:8px 10px}
+#staff-management button{cursor:pointer;background:#2c6447;color:#fff;border-color:#2c6447;font-weight:700}
+#staff-management button:disabled{opacity:.55}
+#staff-management .wide{grid-column:1/-1}
+#staff-management .actions{display:flex;align-items:end}
+#staff-management .staff-list{display:grid;gap:10px}
+#staff-management .staff{border:1px solid #dbe2d9;border-radius:9px;overflow:hidden}
+#staff-management .staff>summary{list-style:none;cursor:pointer;padding:14px;display:flex;justify-content:space-between;gap:12px;font-weight:750;background:#f8faf8}
+#staff-management .staff>summary::-webkit-details-marker{display:none}
+#staff-management .staff>summary::after{content:'＋';font-size:19px}
+#staff-management .staff[open]>summary::after{content:'−'}
+#staff-management .off{color:#9a3535;font-size:12px;margin-left:7px}
+#staff-management .staff-body{padding:14px;border-top:1px solid #dbe2d9}
+#staff-management .staff-fields{display:grid;grid-template-columns:1fr 1fr 150px auto auto;gap:9px;align-items:end}
+#staff-management .password{display:flex;gap:8px;margin-top:14px;padding-top:14px;border-top:1px dashed #ccd5cd}
+#staff-management .password input{flex:1}
+#staff-management .meta{font-size:13px;color:#617067;margin:10px 0 0}
+#staff-management .flash{display:none;padding:11px 14px;border-radius:7px;margin-bottom:12px;background:#e6f4e9;color:#24613b}
+#staff-management .flash.show{display:block}
+#staff-management .flash.error{display:block;background:#f8e5e5;color:#8b2929}
+#staff-management table{width:100%;border-collapse:collapse}
+#staff-management th,#staff-management td{text-align:left;padding:10px 8px;border-bottom:1px solid #e1e7e1;vertical-align:top}
+#staff-management th{font-size:13px;color:#617067}
+#staff-management .audit-wrap{overflow-x:auto}
+#staff-management .empty{color:#617067;padding:14px;text-align:center}
+@media(max-width:800px){#staff-management .staff-fields{grid-template-columns:1fr 1fr}
+#staff-management .grid{grid-template-columns:1fr 1fr}}
+@media(max-width:520px){
+#staff-management .grid,#staff-management .staff-fields{grid-template-columns:1fr}
+#staff-management .wide{grid-column:auto}
+#staff-management .password{display:grid}}

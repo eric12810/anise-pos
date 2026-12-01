@@ -29,15 +29,23 @@ builder.Services.AddCors(WebsiteCors.Configure);
 builder.Services.AddProblemDetails();
 builder.Services.AddHttpClient();
 builder.Services.AddSingleton<GoogleRouteDiagnosticState>();
+builder.Services.AddSingleton<AnisePOS.Api.Domain.PostcodeDirectoryMetrics>();
 builder.Services.AddSingleton<GoogleMailTokenStore>();
 builder.Services.AddSingleton<GmailConfirmationSender>();
-builder.Services.AddHostedService<WebsiteConfirmationWorker>();
-builder.Services.AddHostedService<WebsiteStripeReconciliationWorker>();
+// Local development often uses a restored database. Keep background deliveries
+// and cleanup from acting on copied pending records during endpoint testing.
+if (!builder.Environment.IsDevelopment())
+{
+    builder.Services.AddHostedService<WebsiteConfirmationWorker>();
+    builder.Services.AddHostedService<WebsiteStripeReconciliationWorker>();
+}
 builder.Services.AddSingleton<PushKeyStore>();
-builder.Services.AddHostedService<StaffPushWorker>();
+if (!builder.Environment.IsDevelopment())
+    builder.Services.AddHostedService<StaffPushWorker>();
 builder.Services.AddSingleton<ReceiptPrinter>();
 builder.Services.AddSingleton<CallerEventStore>();
-builder.Services.AddHostedService<CallerEventCleanupWorker>();
+if (!builder.Environment.IsDevelopment())
+    builder.Services.AddHostedService<CallerEventCleanupWorker>();
 builder.Services.AddRateLimiter(options => options.AddPolicy("caller-events", context =>
     RateLimitPartition.GetFixedWindowLimiter(context.Connection.RemoteIpAddress?.ToString() ?? "unknown", _ =>
         new FixedWindowRateLimiterOptions { PermitLimit = 30, Window = TimeSpan.FromMinutes(1), QueueLimit = 0, AutoReplenishment = true })));
@@ -82,10 +90,16 @@ builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationSc
             context.Response.StatusCode = StatusCodes.Status401Unauthorized;
             return Task.CompletedTask;
         };
+        options.Events.OnRedirectToAccessDenied = context =>
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            return Task.CompletedTask;
+        };
     });
 builder.Services.AddAuthorizationBuilder()
     .AddPolicy("ManageMenu", policy => policy.RequireRole("Owner", "Manager"))
     .AddPolicy("ViewReports", policy => policy.RequireRole("Owner", "Manager"))
+    .AddPolicy("ManageCustomers", policy => policy.RequireRole("Owner", "Manager"))
     .AddPolicy("ManageStaff", policy => policy.RequireRole("Owner"))
     .AddPolicy("GoogleRoutesDiagnosticOwner", policy => policy.RequireRole("Owner"));
 
@@ -253,6 +267,8 @@ app.MapStaffPushEndpoints();
 app.MapCallerEventEndpoints();
 
 app.MapReportEndpoints();
+app.MapCustomerEndpoints();
+app.MapPostcodeDirectoryEndpoints();
 app.MapAdminEndpoints();
 app.MapPromotionEndpoints();
 app.MapStaffAuthEndpoints();

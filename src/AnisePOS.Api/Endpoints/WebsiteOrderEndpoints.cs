@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.AspNetCore.DataProtection;
 using AnisePOS.Api.Email;
 using System.Net.Http.Json;
+using System.Data;
 
 namespace AnisePOS.Api.Endpoints;
 
@@ -243,6 +244,8 @@ public static class WebsiteOrderEndpoints
             }
             var snapshot = System.Text.Json.JsonSerializer.Serialize(new {
                 protectedConfirmation, promoCode = request.PromoCode?.Trim().ToUpperInvariant(), recordPromoRedemption = offer.CodeApplied && offer.RecordCode, order.OrderType, order.CustomerName, order.CustomerPhone, order.DeliveryAddress,
+                customerEmail = request.Email?.Trim(), addressLine1 = request.AddressLine1?.Trim(), addressLine2 = request.AddressLine2?.Trim(), postcode = request.Postcode?.Trim(),
+                addressProvenance = request.OrderType == OrderType.Delivery ? AddressProvenance.WebsiteManual : null,
                 order.Subtotal, order.DeliveryFee, order.DiscountTotal, order.Total, order.Notes,
                 lines = order.Lines.Select(l => new { l.ProductId, l.ProductVariantId, l.ProductName, l.VariantName,
                     l.UnitPrice, l.Quantity, l.LineTotal, l.Notes,
@@ -295,7 +298,8 @@ public static class WebsiteOrderEndpoints
         }).RequireCors("PublicWebsiteCheckout").RequireRateLimiting("website-checkout");
 
         app.MapPost("/api/website/orders/cash", async (WebsiteCashOrder request, AniseDbContext db,
-            IConfiguration config, IHttpClientFactory clients, IDataProtectionProvider protection, CancellationToken ct) =>
+            IConfiguration config, IHttpClientFactory clients, IDataProtectionProvider protection,
+            IServiceScopeFactory scopes, ILoggerFactory loggerFactory, CancellationToken ct) =>
         {
             if (!config.GetValue("WebsiteCheckout:Enabled", true))
                 return Results.Problem("Online ordering is not available yet.", statusCode: 503);
@@ -309,8 +313,13 @@ public static class WebsiteOrderEndpoints
                 return Results.BadRequest(new { message = "Check your order and contact details." });
             var reference = request.RequestId.ToString("D");
             var existing = await db.Payments.AsNoTracking().Where(p => p.Provider == "WebsiteCash" && p.ProviderReference == reference)
-                .Select(p => new { p.Order.OrderNumber, p.Order.Total }).SingleOrDefaultAsync(ct);
-            if (existing is not null) return Results.Ok(existing);
+                .Select(p => new { p.Order.OrderNumber, p.Order.Total, p.Order.DeliveryAddress, p.Order.AddressProvenance }).SingleOrDefaultAsync(ct);
+            if (existing is not null)
+            {
+                await PostcodeDirectory.LearnAfterOrderAsync(scopes, existing.DeliveryAddress, existing.AddressProvenance,
+                    config, loggerFactory.CreateLogger("PostcodeDirectory"), ct);
+                return Results.Ok(new { existing.OrderNumber, existing.Total });
+            }
             var availability = OrderingAvailability.Evaluate(await OrderingAvailability.Get(db, ct), DateTimeOffset.UtcNow);
             if (!availability.Accepting) return Results.Json(new { code = "ordering_closed", message = availability.Reason, availability.NextOpenAt }, statusCode: 403);
 
@@ -347,6 +356,7 @@ public static class WebsiteOrderEndpoints
                 .ToDictionaryAsync(v => v.Id, ct);
             if (variants.Count != ids.Count) return Results.BadRequest(new { message = "A selected item is no longer available." });
             var order = new Order { OrderType = request.OrderType, Status = OrderStatus.Placed,
+                AddressProvenance = request.OrderType == OrderType.Delivery ? AddressProvenance.WebsiteManual : null,
                 CustomerName = request.Name.Trim(), CustomerPhone = request.Phone.Trim(), DeliveryAddress = address, DeliveryFee = fee, Notes = requiresApproval ? "Outside normal delivery radius — staff approval required; customer informed order may be declined." : null };
             foreach (var item in request.Lines)
             {
@@ -391,14 +401,28 @@ public static class WebsiteOrderEndpoints
                 db.WebsiteConfirmations.Add(new WebsiteConfirmation { Order = order,
                     ProtectedPayload = protection.CreateProtector("Anise.WebsiteConfirmation.v1").Protect(System.Text.Json.JsonSerializer.Serialize(payload)) });
             }
-            try { await db.SaveChangesAsync(ct); }
+            await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+            var association = await new CustomerManagement(db).AssociateAsync(request.Phone, request.Name,
+                request.OrderType == OrderType.Delivery ? string.Join('\n', new[] { request.Postcode?.Trim(), request.AddressLine1?.Trim(), request.AddressLine2?.Trim() }.Where(x => !string.IsNullOrWhiteSpace(x))) : null,
+                request.OrderType == OrderType.Delivery, true, ct: ct, websiteGuest: true, email: request.Email);
+            order.Customer = association.Customer;
+            order.CustomerAddress = association.Address;
+            try
+            {
+                if (!await OrderNumbers.SaveNewOrderAsync(db, order, ct)) return Results.Problem("Could not allocate an order number. Please retry.", statusCode: 503);
+                await transaction.CommitAsync(ct);
+            }
             catch (DbUpdateException)
             {
+                await transaction.RollbackAsync(ct);
                 var duplicate = await db.Payments.AsNoTracking().Where(p => p.Provider == "WebsiteCash" && p.ProviderReference == reference)
                     .Select(p => new { p.Order.OrderNumber, p.Order.Total }).SingleOrDefaultAsync(ct);
                 if (duplicate is not null) return Results.Ok(duplicate);
                 throw;
             }
+            await PostcodeDirectory.LearnAfterOrderAsync(scopes,
+                request.OrderType == OrderType.Delivery ? string.Join('\n', new[] { request.Postcode, request.AddressLine1, request.AddressLine2 }.Where(x => !string.IsNullOrWhiteSpace(x))) : null,
+                order.AddressProvenance, config, loggerFactory.CreateLogger("PostcodeDirectory"), ct);
             return Results.Ok(new { order.OrderNumber, order.Total });
         }).RequireCors("PublicWebsiteCheckout").RequireRateLimiting("website-checkout");
     }

@@ -138,7 +138,7 @@ public static class AdminEndpoints
                 c.Id, c.FirstName, c.LastName, c.Email, c.Phone, c.CreatedAtUtc, c.UpdatedAtUtc,
                 Addresses = c.Addresses.Select(a => new { a.Id, a.Label, a.Line1, a.Line2, a.City, a.Postcode, a.IsDefault }).ToList()
             }).ToListAsync(ct);
-            var orders = await db.Orders.AsNoTracking().OrderBy(x => x.OrderNumber).Select(o => new
+            var orders = await db.Orders.AsNoTracking().OrderBy(x => x.CreatedAtUtc).ThenBy(x => x.Id).Select(o => new
             {
                 o.Id, o.OrderNumber, o.CustomerId, o.OrderType, o.Status, o.CustomerName, o.CustomerPhone,
                 o.DeliveryAddress, o.Notes, o.Subtotal, o.DiscountTotal, o.DeliveryFee,
@@ -246,17 +246,14 @@ public static class PromoCodes
 {
     public static string NormalizePhone(string value)
     {
-        var digits = new string(value.Where(char.IsAsciiDigit).ToArray());
-        if (digits.StartsWith("0044")) digits = digits[4..];
-        else if (digits.StartsWith("44")) digits = digits[2..];
-        else return digits;
-        if (!digits.StartsWith('0')) digits = "0" + digits;
-        return digits;
+        return AnisePOS.Api.Domain.TelephoneNumbers.Normalize(value) ?? string.Empty;
     }
     public static Task<bool> Used(AniseDbContext db, string code, string phone, CancellationToken ct)
     {
-        var legacy = phone.StartsWith('0') ? "0" + phone : phone;
-        return db.PromoRedemptions.AnyAsync(x => x.Code == code && (x.Phone == phone || x.Phone == legacy), ct);
+        var legacy = phone.StartsWith("+44", StringComparison.Ordinal) ? "0" + phone[3..] : phone;
+        var doubledLegacy = legacy.StartsWith('0') ? "0" + legacy : legacy;
+        var internationalLegacy = phone.StartsWith('+') ? phone[1..] : phone;
+        return db.PromoRedemptions.AnyAsync(x => x.Code == code && (x.Phone == phone || x.Phone == legacy || x.Phone == doubledLegacy || x.Phone == internationalLegacy), ct);
     }
 
     public static async Task<List<PromoCode>> Get(AniseDbContext db, IConfiguration config, CancellationToken ct)
