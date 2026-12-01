@@ -43,10 +43,10 @@ test('Save address posts only customer details and keeps the cart',async()=>{
 });
 
 test('Save address validates fields and reports server failure',async()=>{
-  const invalid=setup();invalid.elements['#customer-phone'].value='123';
+  const invalid=setup();invalid.elements['#customer-phone'].value='1234567';
   await invalid.elements['#save-address'].onclick();
   assert.equal(invalid.calls.length,0);
-  assert.match(invalid.elements['#save-address-status'].textContent,/Enter name, phone, postcode/);
+  assert.match(invalid.elements['#save-address-status'].textContent,/complete phone number/);
   const failed=setup(false);await failed.elements['#save-address'].onclick();
   assert.equal(failed.calls.length,1);
   assert.equal(failed.state.cart.length,1);
