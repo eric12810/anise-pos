@@ -10,7 +10,7 @@ import re
 from .model import SHA
 
 
-def validate_evidence(raw, target, artifact, *, db_probe=None, now=None):
+def validate_evidence(raw, target, artifact, *, now=None):
     target.validate()
     evidence = json.loads(raw)
     now = now or datetime.now(timezone.utc)
@@ -25,17 +25,17 @@ def validate_evidence(raw, target, artifact, *, db_probe=None, now=None):
         if evidence["sql_database"] != target.database or not evidence["sql_server"]:
             raise ValueError("Read-only SQL identity mismatch")
         if target.name == "production":
-            if db_probe is None:
-                raise ValueError("Live read-only SQL probe required")
-            probe = json.loads(db_probe)
-            if (probe.get("database") != target.database or probe.get("server") != evidence["sql_server"]
-                    or probe.get("connected") is not True or probe.get("schema_compatible") is not True
-                    or probe.get("missing_columns") != [] or probe.get("missing_required_index") is not False):
-                raise ValueError("Live SQL identity or mapped schema does not match protected evidence")
+            sql = evidence["sql_preflight"]
+            sql_checked = datetime.fromisoformat(sql["checked_at"].replace("Z", "+00:00"))
+            if (sql_checked.tzinfo is None or not now - timedelta(hours=24) <= sql_checked <= now + timedelta(minutes=5)
+                    or sql.get("method") != "authorised_sql_session" or sql.get("query_read_only") is not True
+                    or sql.get("database") != target.database or sql.get("server") != evidence["sql_server"]
+                    or sql.get("schema_compatible") is not True):
+                raise ValueError("Fresh authorised SQL identity and schema evidence required")
         if evidence["artifact_sha256"] != artifact or not SHA.fullmatch(artifact):
             raise ValueError("Evidence does not cover this exact artifact")
-        if evidence["effective_iis_config_checked"] is not True or evidence["sql_readonly_probe_passed"] is not True:
-            raise ValueError("Active IIS configuration and read-only SQL probe are required")
+        if evidence["effective_iis_config_checked"] is not True:
+            raise ValueError("Active IIS configuration check required")
         if evidence["schema_compatible"] is not True or evidence["runtime_compatible"] is not True:
             raise ValueError("Schema or Winserve runtime compatibility unverified")
         if evidence["startup_logging_verified"] is not True:

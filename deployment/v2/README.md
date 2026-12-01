@@ -40,9 +40,10 @@ tested and explicitly accepted.
    the release marked healthy. A failed install leaves `app_offline.htm` and the
    last healthy pointer intact.
 2. **Production** resolves a successful V2 staging run and its unexpired exact
-   artifact. A protected environment approval gates the job. The read-only SQL
-   probe checks the connected database and mapped schema without starting the
-   API. Fresh protected evidence must identify the effective IIS site/config,
+   artifact. A protected environment approval gates the job. An authorised
+   operator checks SQL identity and mapped schema with read-only queries in an
+   existing production SQL session without starting the API. Fresh protected
+   evidence must identify the effective IIS site/config,
    SQL identity, runtime, working secure startup logging, schema compatibility,
    and two distinct retained/restorable application and SQL backups. The engine
    verifies and archives all current managed files before uploading. No SQL is
@@ -118,11 +119,18 @@ and expires after 24 hours. Required fields are:
   "ftps_host": "HOST_VERIFIED_IN_WINSERVE",
   "ftps_user": "liveposftp",
   "ftps_root": "/wwwroot",
-  "sql_server": "SERVER_RETURNED_BY_READ_ONLY_SQL_PROBE",
+  "sql_server": "SERVER_RETURNED_BY_SQL_IDENTITY_QUERY",
   "sql_database": "anisedatabase",
   "artifact_sha256": "64_HEX_CHARACTERS_FROM_PACKAGE_MANIFEST",
   "effective_iis_config_checked": true,
-  "sql_readonly_probe_passed": true,
+  "sql_preflight": {
+    "checked_at": "2026-11-14T18:00:00Z",
+    "method": "authorised_sql_session",
+    "query_read_only": true,
+    "database": "anisedatabase",
+    "server": "SERVER_RETURNED_BY_SQL_IDENTITY_QUERY",
+    "schema_compatible": true
+  },
   "schema_compatible": true,
   "runtime_compatible": true,
   "startup_logging_verified": true,
@@ -137,15 +145,13 @@ and expires after 24 hours. Required fields are:
 These booleans are attestations, not automatic Winserve or backup-provider
 checks. Before activation, an authorised operator must verify the **effective**
 IIS `web.config`, inherited/site variables and `ConnectionStrings__AniseDatabase`,
-read-only SQL login and `DB_NAME()`/`@@SERVERNAME`, .NET runtime, actual stdout
-logging location/permissions/retention, and restorable private backups. Do not
-place a connection string, password or log contents in this JSON. The workflow
-also runs `DbProbe` against SQL with a protected read-only login, verifies its
-identity against this evidence, checks that the probe login lacks write access
-to mapped tables, and fails on missing mapped columns or the required payment
-index. The protected schema attestation must also cover types, constraints,
-indexes and migration history; the probe is not a full schema diff. It does
-not execute the API's startup SQL.
+`DB_NAME()`/`@@SERVERNAME` and mapped schema with read-only SQL queries, .NET
+runtime, actual stdout logging location/permissions/retention, and restorable
+private backups. Do not place a connection string, password or log contents in
+this JSON. The protected schema attestation must cover mapped columns, types,
+constraints, indexes and migration history. The workflow checks that this
+attestation matches the exact artifact and is less than 24 hours old; it does
+not independently connect to SQL or execute the API's startup SQL.
 
 Startup exception collection remains a hosting-side operation: Winserve must
 confirm a private writable log directory outside public `wwwroot`, log rotation

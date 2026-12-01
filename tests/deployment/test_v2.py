@@ -31,7 +31,7 @@ class CliSeedGuards(unittest.TestCase):
              mock.patch.object(cli, "validate_evidence"):
             args = ["seed", "--environment", environment, "--release", OLD]
             if environment == "production":
-                args += ["--evidence", __file__, "--db-probe", __file__]
+                args += ["--evidence", __file__]
             try:
                 cli.main(args)
                 error = None
@@ -427,19 +427,24 @@ class V2Tests(unittest.TestCase):
                         ftps_host=PROD.host, ftps_root=PROD.root, ftps_user=PROD.user,
                         sql_database=PROD.database, sql_server="mssqluk20.prosql.net",
                         artifact_sha256=digest, effective_iis_config_checked=True,
-                        sql_readonly_probe_passed=True, schema_compatible=True,
+                        sql_preflight={"checked_at": "2026-11-14T18:00:00Z", "method": "authorised_sql_session",
+                                       "query_read_only": True, "database": PROD.database,
+                                       "server": "mssqluk20.prosql.net", "schema_compatible": True},
+                        schema_compatible=True,
                         runtime_compatible=True, startup_logging_verified=True,
                         pending_sql_migrations=[], backups={
                             "application": {"reference": "private/app/backup-123", "restorable": True, "retained": True},
                             "database": {"reference": "private/sql/backup-123", "restorable": True, "retained": True}})
         from datetime import datetime, timezone
         now = datetime(2026, 11, 14, 19, tzinfo=timezone.utc)
-        probe = json.dumps({"database": "anisedatabase", "server": "mssqluk20.prosql.net", "connected": True,
-                            "schema_compatible": True, "missing_columns": [], "missing_required_index": False})
-        self.assertTrue(preflight.validate_evidence(json.dumps(evidence), PROD, digest, db_probe=probe, now=now))
+        self.assertTrue(preflight.validate_evidence(json.dumps(evidence), PROD, digest, now=now))
         evidence["sql_database"] = "anisedb"
         with self.assertRaises(ValueError):
-            preflight.validate_evidence(json.dumps(evidence), PROD, digest, db_probe=probe, now=now)
+            preflight.validate_evidence(json.dumps(evidence), PROD, digest, now=now)
+        evidence["sql_database"] = PROD.database
+        evidence["sql_preflight"]["checked_at"] = "2026-11-12T18:00:00Z"
+        with self.assertRaises(ValueError):
+            preflight.validate_evidence(json.dumps(evidence), PROD, digest, now=now)
 
     def test_curl_transport_preserves_winserve_rename_and_secret_handling(self):
         ftp = transport.CurlFTPS(PROD, "private-password")
