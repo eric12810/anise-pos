@@ -77,7 +77,7 @@
     updateEstimateOptions();
     const money=value=>new Intl.NumberFormat('en-GB',{style:'currency',currency:'GBP'}).format(value);
     async function load(){
-      const me=await fetch('/api/staff/me'); if(!me.ok){location.href='/staff-login.html';return} const staff=await me.json(); document.querySelector('#staff').textContent=`${staff.name} · ${staff.role}`; document.querySelector('#website-settings-link').hidden=!['Owner','Manager'].includes(staff.role);
+      const me=await fetch('/api/staff/me'); if(!me.ok){location.href='/staff-login.html';return} const staff=await me.json(); document.querySelector('#staff').textContent=`${staff.name} · ${staff.role}`;
       const response=await fetch('/api/menu'); state.menu=await response.json(); state.category=state.menu[0]?.id; renderMenu();
     }
     function escapeMenuText(value){return String(value).replace(/[&<>"']/g, char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));}

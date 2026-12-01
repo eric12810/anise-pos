@@ -23,6 +23,35 @@ test('every shared POS navigation has the same five links and role limits', () =
   }
 });
 
+test('POS loads categories and dishes without the removed Settings link ID', async () => {
+  const html = read('pos.html');
+  const start = html.indexOf('async function load(){');
+  const end = html.indexOf('\n    function escapeMenuText', start);
+  assert.ok(start > 0 && end > start);
+  const requests = [];
+  const staffLabel = {textContent: ''};
+  const menu = [{id: 'category-1', products: [{id: 'dish-1'}]}];
+  const state = {menu: [], category: null};
+  let rendered = false;
+  const context = {
+    state,
+    document: {querySelector: selector => selector === '#staff' ? staffLabel : null},
+    fetch: async url => {
+      requests.push(url);
+      return {ok: true, json: async () => url === '/api/staff/me' ? {name: 'Test Staff', role: 'Owner'} : menu};
+    },
+    renderMenu: () => {rendered = true;},
+  };
+  vm.createContext(context);
+  vm.runInContext(html.slice(start, end), context);
+  await context.load();
+  assert.deepEqual(requests, ['/api/staff/me', '/api/menu']);
+  assert.equal(staffLabel.textContent, 'Test Staff · Owner');
+  assert.equal(state.category, 'category-1');
+  assert.deepEqual(state.menu, menu);
+  assert.ok(rendered);
+});
+
 test('Settings selects the requested section, guards Staff, and follows browser history', () => {
   const html = read('website-settings.html');
   const start = html.indexOf('(function(){\n  const loadedScripts=');
