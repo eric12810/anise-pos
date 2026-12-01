@@ -11,13 +11,20 @@ function extract(begin,end){const start=pos.indexOf(begin),stop=pos.indexOf(end,
 
 test('manual delivery charge replaces the quote without a checkbox and resets with the address',async()=>{
   assert.doesNotMatch(pos,/id="delivery-fee-override"/);
-  const fee={value:'0.00',addEventListener(name,handler){if(name==='input')this.onInput=handler}},status={textContent:''};
-  const context={document:{querySelector:selector=>({'#delivery-fee':fee,'#delivery-fee-status':status}[selector])},
+  assert.match(pos,/<button id="delivery-fee-decrease"[^>]*>◀<\/button><input id="delivery-fee"[^>]*step="0\.50"[^>]*><button id="delivery-fee-increase"[^>]*>▶<\/button>/);
+  const fee={value:'0.00',addEventListener(name,handler){if(name==='input')this.onInput=handler},dispatchEvent(event){this.onInput?.({target:this,...event})}},status={textContent:''};
+  const decrease={},increase={};
+  const context={document:{querySelector:selector=>({'#delivery-fee':fee,'#delivery-fee-status':status,'#delivery-fee-decrease':decrease,'#delivery-fee-increase':increase}[selector])},
     fetch:async()=>({ok:true,json:async()=>({eligible:true,deliveryFee:2,requiresApproval:false})}),
-    AbortSignal:{timeout:()=>undefined},renderCart:()=>{}};
+    AbortSignal:{timeout:()=>undefined},Event:class{constructor(type){this.type=type}},renderCart:()=>{}};
   vm.createContext(context);
   vm.runInContext(extract('let deliveryQuote=null,','function createSuggestionPanel(')+extract("document.querySelector('#delivery-fee').addEventListener('input'",'const customFeeInput='),context);
+  vm.runInContext(extract('function adjustDeliveryFee(deltaPence)',"document.querySelector('#address-select').onchange"),context);
   await context.quoteDelivery('NW1 8ET');assert.equal(fee.value,'2.00');assert.equal(status.textContent,'');
+  increase.onclick();assert.equal(fee.value,'2.50');assert.equal(vm.runInContext('manualDeliveryFeeOverride',context),true);
+  decrease.onclick();assert.equal(fee.value,'2.00');
+  fee.value='0.00';decrease.onclick();assert.equal(fee.value,'0.00');
+  fee.value='1.30';increase.onclick();assert.equal(fee.value,'1.80');
   fee.value='4.50';fee.onInput({target:fee});assert.equal(vm.runInContext('manualDeliveryFeeOverride',context),true);assert.equal(status.textContent,'');
   await context.quoteDelivery('NW1 8ET');assert.equal(fee.value,'4.50');
   fee.value='';fee.onInput({target:fee});assert.equal(vm.runInContext('manualDeliveryFeeOverride',context),false);
