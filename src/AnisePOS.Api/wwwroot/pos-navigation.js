@@ -6,7 +6,7 @@
   if (window.ResizeObserver) new ResizeObserver(updateHeight).observe(header);
   else window.addEventListener('resize', updateHeight);
   updateHeight();
-  const settingsPages = new Set(['/promotions.html', '/menu-admin.html', '/postcode-streets.html', '/staff-admin.html', '/reports.html']);
+  const settingsPages = new Set(['/promotions.html', '/postcode-streets.html']);
   const path = settingsPages.has(location.pathname) ? '/website-settings.html' : location.pathname;
   nav.querySelectorAll('a').forEach(link => { if (link.getAttribute('href') === path) link.setAttribute('aria-current', 'page'); });
   fetch('/api/staff/me', {credentials:'same-origin', cache:'no-store'})
