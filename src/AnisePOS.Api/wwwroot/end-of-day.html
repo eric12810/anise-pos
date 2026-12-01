@@ -9,7 +9,7 @@
   </style>
 </head>
 <body>
-  <div class="controls"><a href="/reports.html">Back to reports</a><a href="/customers.html">Customers</a><button id="print" disabled>Print end-of-day</button></div>
+  <div class="controls"><a href="/website-settings.html#reports">Back to reports</a><a href="/customers.html">Customers</a><button id="print" disabled>Print end-of-day</button></div>
   <p id="print-status" role="status" aria-live="polite"></p>
   <main class="report" id="report"><p>Preparing end-of-day report…</p></main>
   <script>
@@ -102,7 +102,7 @@
       const params=new URLSearchParams({from:from.toISOString(),to:to.toISOString(),timeZoneOffsetMinutes:String(new Date().getTimezoneOffset())});
       try{
         const response=await fetch('/api/reports/end-of-day?'+params,{credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(15000)});
-        if(response.status===401){location.replace('/staff-login.html?return=%2Freports.html');return}
+        if(response.status===401){location.replace('/staff-login.html?return=%2Fwebsite-settings.html%23reports');return}
         if(!response.ok)throw new Error();
         const amounts=await response.json();
         const manual={uberEats:Number(input.uberEats)||0,justEatCard:Number(input.justEatCard)||0,deliveroo:Number(input.deliveroo)||0,justEatCash:Number(input.justEatCash)||0,externalStripe:Number(input.externalStripe)||0};
