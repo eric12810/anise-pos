@@ -13,16 +13,16 @@ const source=extract('function applySavedAddress(address){','function displayCus
   extract('function onPostcodeInput(){',"manualPostcode.addEventListener('input'");
 
 function setup(){
-  const ids=['delivery-address','delivery-address-2','delivery-instructions','route-summary','delivery-fee','delivery-fee-override'];
+  const ids=['delivery-address','delivery-address-2','delivery-instructions','route-summary','delivery-fee'];
   const elements=Object.fromEntries(ids.map(id=>[id,{value:'',textContent:'',checked:false}]));
   const manualPostcode={value:''};
   const counts={local:0,manual:0,quote:0,route:0,fee:0,fetch:0};
   const context={state:{type:'Delivery',deliveryAddress:{postcode:'',line1:'',line2:''}},manualPostcode,postcodeSearch:manualPostcode,
-    addressProvenance:'Unknown',selectedAddressId:null,savedAddresses:[],selectedPlace:null,routeVersion:0,deliveryEditVersion:0,
+    addressProvenance:'Unknown',selectedAddressId:null,savedAddresses:[],selectedPlace:null,routeVersion:0,deliveryEditVersion:0,manualDeliveryFeeOverride:false,
     document:{querySelector:selector=>elements[selector.slice(1)]},
     switchToManualSearch:()=>counts.manual++,clearLocalLookup:()=>counts.local++,
     savedSuggestions:{close:()=>{}},renderSavedAddresses:()=>{},
-    setPostcodeSearchValue:value=>{manualPostcode.value=value},invalidateDeliveryQuote:()=>{counts.fee++;elements['delivery-fee'].value='0.00';elements['delivery-fee-override'].checked=false},
+    setPostcodeSearchValue:value=>{manualPostcode.value=value},invalidateDeliveryQuote:()=>{counts.fee++;elements['delivery-fee'].value='0.00';context.manualDeliveryFeeOverride=false},
     markDeliveryEdited:()=>context.deliveryEditVersion++,quoteDelivery:()=>counts.quote++,scheduleRoute:()=>counts.route++,
     fetch:()=>{counts.fetch++;throw Error('Unexpected request')}
   };
@@ -49,7 +49,7 @@ test('saved address fills directly and editing it never claims independent prove
 test('new delivery address resets saved provenance and clears address details',()=>{
   const {context,elements,counts}=setup();
   context.applySavedAddress({addressId:'saved',postcode:'NW1 8ET',line1:'Flat 3',line2:'High Street',deliveryInstructions:'Old note'});
-  elements['delivery-fee'].value='7.00';elements['delivery-fee-override'].checked=true;
+  elements['delivery-fee'].value='7.00';context.manualDeliveryFeeOverride=true;
   context.applySavedAddress(null);
   assert.equal(context.addressProvenance,'TelephoneManual');
   assert.equal(context.selectedAddressId,null);
@@ -57,7 +57,7 @@ test('new delivery address resets saved provenance and clears address details',(
   assert.equal(elements['delivery-address-2'].value,'');
   assert.equal(elements['delivery-instructions'].value,'');
   assert.equal(elements['delivery-fee'].value,'0.00');
-  assert.equal(elements['delivery-fee-override'].checked,false);
+  assert.equal(context.manualDeliveryFeeOverride,false);
   assert.equal(counts.fetch,0);
 });
 
