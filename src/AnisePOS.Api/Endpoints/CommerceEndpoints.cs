@@ -365,7 +365,9 @@ public static class CommerceEndpoints
             var totalCount = await ordersQuery.CountAsync();
             var items = await ordersQuery.OrderByDescending(o => o.CreatedAtUtc).ThenByDescending(o => o.Id)
                 .Skip((page - 1) * pageSize).Take(pageSize)
-                .Select(o => new OrderHistoryItemResponse(o.OrderNumber, o.CreatedAtUtc, o.OrderType, o.Status,
+                .Select(o => new OrderHistoryItemResponse(o.OrderNumber,
+                    o.Payments.Any(p => p.Provider == "WebsiteCash" || p.Provider == "StripeCheckout") ? "WEB" : "POS",
+                    o.CreatedAtUtc, o.OrderType, o.Status,
                     o.CustomerName, o.CustomerPhone, o.Total, o.Lines.Sum(l => l.Quantity),
                     o.Payments.OrderByDescending(p => p.CreatedAtUtc)
                         .Select(p => new ReceiptPaymentResponse(p.Method, p.Status)).FirstOrDefault(),
@@ -730,7 +732,7 @@ public sealed record PostcodeAddressResponse(string Address, string Postcode, st
 public sealed record DrivingRouteRequest(string? Postcode, string? Address, string? PlaceId);
 public sealed record DrivingRouteResponse(long DistanceMetres, double DistanceMiles, int DurationMinutes, decimal DeliveryFee, string? EncodedPolyline);
 public sealed record OrderHistoryResponse(List<OrderHistoryItemResponse> Items, int Page, int PageSize, int TotalCount);
-public sealed record OrderHistoryItemResponse(long OrderNumber, DateTimeOffset CreatedAtUtc, OrderType OrderType,
+public sealed record OrderHistoryItemResponse(long OrderNumber, string Source, DateTimeOffset CreatedAtUtc, OrderType OrderType,
     OrderStatus Status, string? CustomerName, string? CustomerPhone, decimal Total, int ItemCount,
     ReceiptPaymentResponse? Payment, decimal CompletedRefunds, bool CanRefund, bool CanReopen);
 public sealed record MenuImportRequest(List<MenuImportCategory> Categories);
