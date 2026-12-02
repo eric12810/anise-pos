@@ -7,9 +7,9 @@ import vm from 'node:vm';
 const web = path.resolve('src/AnisePOS.Api/wwwroot');
 const read = name => fs.readFileSync(path.join(web, name), 'utf8');
 
-test('every shared POS navigation has the same five links and role limits', () => {
+test('every shared POS navigation shows Reports and Settings with role limits', () => {
   const pages = ['pos.html', 'orders.html', 'history.html', 'customers.html', 'website-settings.html', 'promotions.html', 'postcode-streets.html'];
-  const expected = ['/pos.html', '/orders.html', '/history.html', '/customers.html', '/website-settings.html'];
+  const expected = ['/pos.html', '/orders.html', '/history.html', '/website-settings.html#reports', '/website-settings.html'];
   for (const page of pages) {
     const nav = read(page).match(/<nav class="pos-navigation"[^>]*>(.*?)<\/nav>/s)?.[1];
     assert.ok(nav, `${page} has shared navigation`);
@@ -18,8 +18,8 @@ test('every shared POS navigation has the same five links and role limits', () =
       roles: attributes.match(/data-roles="([^"]+)"/)?.[1],
     }));
     assert.deepEqual(links.map(link => link.href), expected, page);
-    assert.equal(links[3].roles, 'Owner,Manager,Cashier', page);
-    assert.equal(links[4].roles, 'Owner,Manager', page);
+    assert.equal(links[3].roles, 'Owner,Manager', page);
+    assert.equal(links[4].roles, 'Owner,Manager,Cashier', page);
   }
 });
 
@@ -58,7 +58,7 @@ test('Settings selects the requested section, guards Staff, and follows browser 
   const end = html.indexOf('})();\n</script>', start);
   assert.ok(start > 0 && end > start);
   const code = html.slice(start, end + 5);
-  const ids = ['delivery', 'ordering', 'promo-codes', 'promotions', 'printer', 'pos-settings', 'staff-management', 'reports', 'menu-manager'];
+  const ids = ['delivery', 'ordering', 'promo-codes', 'promotions', 'printer', 'pos-settings', 'staff-management', 'reports', 'menu-manager', 'customer-access'];
   const sections = ids.map(id => ({id, hidden: true}));
   const links = ids.map(id => ({href: `#${id}`, attrs: new Map(), getAttribute(name) {return name === 'href' ? this.href : this.attrs.get(name)}, setAttribute(name, value) {this.attrs.set(name, value)}, removeAttribute(name) {this.attrs.delete(name)}}));
   const events = new Map();
@@ -66,7 +66,9 @@ test('Settings selects the requested section, guards Staff, and follows browser 
   const scripts = [];
   const location = {pathname: '/website-settings.html', search: '', hash: '#staff-management'};
   const window = {settingsRole: 'Manager', addEventListener: (name, listener) => events.set(name, listener), initDeliverySettings: () => calls.push('delivery'), initStaffSettings: () => calls.push('staff'), initReportsSettings: () => calls.push('reports')};
-  const document = {querySelectorAll: selector => selector === '.settings-section' ? sections : links, createElement: () => ({}), head: {append: script => scripts.push(script)}, body: {classList: {toggle: (name, enabled) => calls.push(`${name}:${enabled}`)}}};
+  const title = {textContent: ''}, intro = {hidden: false};
+  const customerLink = {attrs: new Map(), setAttribute(name, value) {this.attrs.set(name, value)}, removeAttribute(name) {this.attrs.delete(name)}};
+  const document = {title: '', querySelector: selector => selector === 'header h1' ? title : selector === '.intro' ? intro : customerLink, querySelectorAll: selector => selector === '.settings-section' ? sections : links, createElement: () => ({}), head: {append: script => scripts.push(script)}, body: {classList: {toggle: (name, enabled) => calls.push(`${name}:${enabled}`)}}};
   const history = {replaceState: (state, title, url) => {location.hash = url.slice(url.indexOf('#')); calls.push('replace')}};
   vm.runInNewContext(code, {window, document, location, history});
   assert.equal(location.hash, '#delivery');
@@ -79,6 +81,8 @@ test('Settings selects the requested section, guards Staff, and follows browser 
   assert.equal(sections.find(section => !section.hidden)?.id, 'reports');
   assert.ok(calls.includes('reports'));
   assert.equal(links.find(link => link.href === '#reports').attrs.get('aria-current'), 'location');
+  assert.equal(title.textContent, 'Reports');
+  assert.equal(intro.hidden, true);
 
   window.settingsRole = 'Owner';
   location.hash = '#staff-management';
@@ -100,6 +104,51 @@ test('Settings selects the requested section, guards Staff, and follows browser 
   assert.ok(calls.includes('menu'));
   events.get('hashchange')();
   assert.equal(scripts.length, 1, 'revisiting Menu manager does not load another script');
+
+  window.settingsRole = 'Cashier';
+  location.hash = '#reports';
+  events.get('hashchange')();
+  assert.equal(location.hash, '#customer-access');
+  assert.equal(sections.find(section => !section.hidden)?.id, 'customer-access');
+  assert.equal(title.textContent, 'Settings');
+  assert.equal(customerLink.attrs.get('aria-current'), 'location');
+});
+
+test('POS settings links follow the requested order', () => {
+  const html = read('website-settings.html');
+  const group = html.match(/<div class="settings-nav-group"><span>POS settings<\/span>(.*?)<\/div>/)?.[1];
+  assert.ok(group);
+  assert.deepEqual([...group.matchAll(/<a [^>]*>([^<]+)<\/a>/g)].map(([, label]) => label),
+    ['Menu manager', 'Customer', 'Staff', 'Receipt printer', 'Notifications']);
+  assert.match(group, /href="\/customers\.html">Customer<\/a>/);
+  assert.match(read('pos-navigation.js'), /'\/customers\.html'\]/);
+});
+
+test('main navigation highlights Reports separately and treats Customer as Settings', async () => {
+  const code = read('pos-navigation.js');
+  for (const [pathname, hash, active] of [
+    ['/website-settings.html', '#reports', '/website-settings.html#reports'],
+    ['/customers.html', '', '/website-settings.html'],
+  ]) {
+    const links = ['/pos.html', '/orders.html', '/history.html', '/website-settings.html#reports', '/website-settings.html']
+      .map((href, index) => ({href, dataset: {roles: index === 3 ? 'Owner,Manager' : 'Owner,Manager,Cashier'}, attrs: new Map(), getAttribute(name) {return name === 'href' ? href : this.attrs.get(name)}, setAttribute(name, value) {this.attrs.set(name, value)}, removeAttribute(name) {this.attrs.delete(name)}}));
+    const nav = {closest: () => ({offsetHeight: 68}), querySelectorAll: selector => selector === 'a' ? links : links.slice(3)};
+    const events = new Map();
+    const location = {pathname, hash};
+    const window = {addEventListener: (name, listener) => events.set(name, listener)};
+    const document = {querySelector: () => nav, documentElement: {style: {setProperty() {}}}, head: {append() {}}, createElement: () => ({})};
+    vm.runInNewContext(code, {window, document, location, fetch: async () => ({ok: true, json: async () => ({role: 'Cashier'})})});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(links.find(link => link.href === active).attrs.get('aria-current'), 'page');
+    assert.equal(links[3].hidden, true, 'Cashiers cannot access Reports');
+    assert.equal(links[4].hidden, false, 'Cashiers retain Settings access');
+    if (pathname === '/website-settings.html') {
+      location.hash = '#delivery';
+      events.get('hashchange')();
+      assert.equal(links[4].attrs.get('aria-current'), 'page');
+      assert.equal(links[3].attrs.has('aria-current'), false);
+    }
+  }
 });
 
 test('legacy links replace history and menu management is a Settings section', () => {
