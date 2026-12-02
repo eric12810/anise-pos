@@ -49,6 +49,31 @@ test('Rice and Noodles select the large available size and retain its basket pri
   assert.equal(state.cart[1].unit, 6);
 });
 
+test('Total opens Stripe for Stripe delivery and still copies the amount', async () => {
+  const state = {type: 'Delivery', payment: 'Stripe'};
+  const total = {textContent: '£18.50'};
+  const status = {textContent: ''};
+  const opened = [];
+  const copied = [];
+  const button = {};
+  const document = {querySelector: selector => ({'#copy-total': button, '#total': total, '#copy-status': status})[selector]};
+  const context = vm.createContext({state, document, location: {hostname: 'pos-staging.loveanise.co.uk'},
+    window: {open: (...args) => {opened.push(args); return {}; }},
+    navigator: {clipboard: {writeText: async value => {copied.push(value); }}}});
+  vm.runInContext(extract(pos, "    document.querySelector('#copy-total').onclick = async () => {", "    document.querySelectorAll('#types button')"), context);
+  await button.onclick();
+  assert.equal(copied[0], '18.50');
+  assert.equal(opened.length, 1);
+  assert.match(opened[0][0], /\/test\/payments\/new$/);
+  assert.match(status.textContent, /Stripe opened/);
+  state.payment = 'SumUp';
+  await button.onclick();
+  assert.equal(opened.length, 1);
+  state.payment = 'Stripe'; state.type = 'Collection';
+  await button.onclick();
+  assert.equal(opened.length, 1);
+});
+
 class Element {
   constructor(tag, text, className) {
     this.tag = tag; this.textContent = text || ''; this.className = className || '';
