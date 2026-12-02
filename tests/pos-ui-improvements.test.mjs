@@ -112,3 +112,44 @@ test('WEB card shows contact details; unpaid POS delivery can start and still sh
   assert.ok(posNodes.some(node => node.textContent === 'Mark paid'));
   assert.equal(posNodes.find(node => node.textContent === 'Mark completed').disabled, true);
 });
+
+test('website acceptance requires a delivery or collection time and keeps details read only', () => {
+  const selected = [];
+  const context = vm.createContext({
+    element: (tag, text, className) => new Element(tag, text, className),
+    money: {format: amount => `£${amount.toFixed(2)}`},
+    createPaymentDropdown: () => ({toggle() {}}),
+    acceptWebsiteOrder: (_order, minutes) => selected.push(minutes),
+    declineWebsiteOrder() {}, openAcceptance() {}, markPaid() {}, cancelOrder() {},
+  });
+  vm.runInContext(extract(queue, 'function deliveryPostcode(', 'function loadQueueMaps(') +
+    extract(queue, 'function buildOrderCard(', 'async function cancelOrder('), context);
+  for (const [type, quick, firstLong, step] of [
+    ['Delivery', [30, 45, 60], 70, 10], ['Collection', [15, 20, 30], 35, 5]
+  ]) {
+    const order = {orderNumber: 1024, orderType: type, status: 'Placed', source: 'WEB',
+      createdAtUtc: '2026-12-02T12:00:00Z', customerName: 'Customer', customerPhone: '07123456789',
+      paymentProvider: 'WebsiteCash', paymentMethod: 'Cash', paymentStatus: 'Pending',
+      total: 20, lines: [{quantity: 1, productName: 'Dish', variantName: 'Regular', modifiers: [], notes: null}]};
+    const card = vm.runInContext('buildOrderCard(order, "new", false, true)', vm.createContext({...context, order}));
+    const nodes = all(card);
+    assert.ok(nodes.some(node => node.textContent === `Estimated ${type} Time`));
+    assert.ok(nodes.some(node => node.textContent === 'Customer'));
+    assert.ok(nodes.some(node => node.textContent === 'Order total £20.00'));
+    assert.ok(nodes.some(node => node.textContent === 'Cash · Pending'));
+    assert.ok(nodes.some(node => node.textContent === 'Decline order'));
+    assert.ok(!nodes.some(node => node.textContent === 'Cancel order' || node.textContent === 'Accept order'));
+    const buttons = nodes.filter(node => node.className === 'accept-time-choice');
+    assert.deepEqual(buttons.map(node => node.textContent), quick.map(minutes => `${minutes} min`));
+    buttons[0].listeners.click();
+    assert.equal(selected.at(-1), quick[0]);
+    const select = nodes.find(node => node.className === 'eta-wheel');
+    assert.equal(select.children[0].value, '');
+    assert.equal(select.children[0].selected, true);
+    assert.equal(Number(select.children[1].value), firstLong);
+    assert.equal(Number(select.children[2].value), firstLong + step);
+    select.value = String(firstLong);
+    select.listeners.change();
+    assert.equal(selected.at(-1), firstLong);
+  }
+});

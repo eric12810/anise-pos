@@ -7,6 +7,8 @@ Pushing to staging runs the POS staging FTPS workflow: restore, build, applicati
 Private repository: `eric12810/anise-pos`. Both `main` and `staging` are published.
 Work on `staging`; pushing runs the staging deployment workflow.
 
+New website order push reminders use the existing `StaffPushDeliveries` table; no database migration is required. The hosted POS worker checks for new orders every five seconds and repeats each registered device's push while the order remains `Placed`. Set `StaffPush__ReminderIntervalSeconds` in the POS host configuration to change the default 30-second interval (10–3600 seconds). Each reminder uses a short push TTL and the order-specific notification tag.
+
 Confirmed by the user:
 - Site: `https://pos-staging.loveanise.co.uk`.
 - SolidCP Home Folder: `\pos-staging.loveanise.co.uk\wwwroot`.

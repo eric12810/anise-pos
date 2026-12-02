@@ -511,6 +511,11 @@ if (!StaffPushEndpoints.ValidEndpoint("https://web.push.apple.com/Qabcdef") ||
     StaffPushEndpoints.ValidEndpoint("https://user@web.push.apple.com/test"))
     throw new Exception("Staff notification endpoint validation failed.");
 Console.WriteLine("Passed staff push endpoint validation checks.");
+if (StaffPushWorker.ReminderInterval(new ConfigurationBuilder().Build()) != TimeSpan.FromSeconds(30) ||
+    StaffPushWorker.ReminderInterval(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+    { ["StaffPush:ReminderIntervalSeconds"] = "45" }).Build()) != TimeSpan.FromSeconds(45))
+    throw new Exception("Staff push reminder interval configuration failed.");
+Console.WriteLine("Passed staff push reminder interval configuration checks.");
 var pushRoot = Path.Combine(Path.GetTempPath(), "anise-push-test-" + Guid.NewGuid().ToString("N"));
 var pushEnvironment = new TestPushEnvironment { ContentRootPath = Path.Combine(pushRoot, "site") };
 var pushProtection = new EphemeralDataProtectionProvider();
