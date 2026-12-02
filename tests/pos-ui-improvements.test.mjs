@@ -18,18 +18,22 @@ function extract(source, start, end) {
 
 test('Rice and Noodles select the large available size and retain its basket price', () => {
   const rice = {id: 'rice', variants: [{id: 'small', name: '500ml', price: 6}, {id: 'large', name: '750ml', price: 7.5}]};
+  const duckRice = {id: 'duck-rice', variants: [{id: 'duck-small', name: '500ml', price: 7}, {id: 'duck-large', name: '750ml', price: 8.5}]};
   const noodles = {id: 'noodles', variants: [{id: 'small', name: 'Small', price: 6}, {id: 'large', name: 'Large', price: 8}]};
   const curry = {id: 'curry', variants: [{id: 'small', name: 'Small', price: 6}, {id: 'large', name: 'Large', price: 8}]};
-  const state = {menu: [{id: 'rice-category', name: 'Rice', products: [rice]}, {id: 'noodles-category', name: 'Noodles', products: [noodles]}, {id: 'curry-category', name: 'Curry', products: [curry]}], category: 'rice-category', cart: []};
+  const state = {menu: [{id: 'rice-category', name: 'Rice', products: [rice, duckRice]}, {id: 'noodles-category', name: 'Noodles', products: [noodles]}, {id: 'curry-category', name: 'Curry', products: [curry]}, {id: 'creations-category', name: 'Anise Creations', products: [rice, duckRice, curry]}], category: 'rice-category', cart: []};
   const context = vm.createContext({state, renderCart() {}});
-  vm.runInContext(extract(pos, '    function defaultVariant(product)', '    function renderMenu()') +
+  vm.runInContext(extract(pos, '    function largeRiceOrNoodleVariant(product)', '    function renderMenu()') +
     extract(pos, '    function cartLineKey(', '    function requiresSelection('), context);
   assert.equal(vm.runInContext('defaultVariant(state.menu[0].products[0]).id', context), 'large');
   state.category = 'noodles-category';
   assert.equal(vm.runInContext('defaultVariant(state.menu[1].products[0]).id', context), 'large');
   state.category = 'curry-category';
   assert.equal(vm.runInContext('defaultVariant(state.menu[2].products[0]).id', context), 'small');
-  state.category = 'rice-category';
+  state.category = 'creations-category';
+  assert.equal(vm.runInContext('defaultVariant(state.menu[3].products[0]).id', context), 'large');
+  assert.equal(vm.runInContext('defaultVariant(state.menu[3].products[1]).id', context), 'duck-large');
+  assert.equal(vm.runInContext('defaultVariant(state.menu[3].products[2]).id', context), 'small');
   vm.runInContext('addToCart(state.menu[0].products[0], defaultVariant(state.menu[0].products[0]), [])', context);
   assert.equal(state.cart[0].variantId, 'large');
   assert.equal(state.cart[0].unit, 7.5);
