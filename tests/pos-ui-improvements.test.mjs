@@ -17,11 +17,13 @@ function extract(source, start, end) {
 }
 
 test('Rice and Noodles select the large available size and retain its basket price', () => {
-  const rice = {id: 'rice', variants: [{id: 'small', name: '500ml', price: 6}, {id: 'large', name: '750ml', price: 7.5}]};
-  const duckRice = {id: 'duck-rice', variants: [{id: 'duck-small', name: '500ml', price: 7}, {id: 'duck-large', name: '750ml', price: 8.5}]};
-  const noodles = {id: 'noodles', variants: [{id: 'small', name: 'Small', price: 6}, {id: 'large', name: 'Large', price: 8}]};
-  const curry = {id: 'curry', variants: [{id: 'small', name: 'Small', price: 6}, {id: 'large', name: 'Large', price: 8}]};
-  const state = {menu: [{id: 'rice-category', name: 'Rice', products: [rice, duckRice]}, {id: 'noodles-category', name: 'Noodles', products: [noodles]}, {id: 'curry-category', name: 'Curry', products: [curry]}, {id: 'creations-category', name: 'Anise Creations', products: [rice, duckRice, curry]}], category: 'rice-category', cart: []};
+  const rice = {id: 'rice', name: 'Smoky Chicken Fried Rice', variants: [{id: 'small', name: '500ml', price: 6}, {id: 'large', name: '750ml', price: 7.5}]};
+  const duckRice = {id: 'duck-rice', name: 'Crispy Duck Fried Rice', variants: [{id: 'duck-small', name: '500ml', price: 7}, {id: 'duck-large', name: '750ml', price: 8.5}]};
+  const noodles = {id: 'noodles', name: 'Singapore Rice Noodles', variants: [{id: 'small', name: 'Small', price: 6}, {id: 'large', name: 'Large', price: 8}]};
+  const curry = {id: 'curry', name: 'Vegan Sauces', variants: [{id: 'small', name: 'Small', price: 6}, {id: 'large', name: 'Large', price: 8}]};
+  const veganNoodles = ['Singapore Rice Noodles', 'Vegetable Rice Noodles'].map((name, index) => ({id: 'vegan-noodles-' + index, name, variants: [{id: 'vegan-small-' + index, name: '500ml', price: 6}, {id: 'vegan-large-' + index, name: '750ml', price: 7.5}]}));
+  const veganRice = {id: 'vegan-rice', name: 'Fried Rice', variants: [{id: 'fried-small', name: '500ml', price: 5.5}, {id: 'fried-large', name: '750ml', price: 7}]};
+  const state = {menu: [{id: 'rice-category', name: 'Rice', products: [rice, duckRice]}, {id: 'noodles-category', name: 'Noodles', products: [noodles]}, {id: 'curry-category', name: 'Curry', products: [curry]}, {id: 'creations-category', name: 'Anise Creations', products: [rice, duckRice, curry]}, {id: 'vegan-category', name: 'Vegan Sides', products: [rice, ...veganNoodles, veganRice, curry]}], category: 'rice-category', cart: []};
   const context = vm.createContext({state, renderCart() {}});
   vm.runInContext(extract(pos, '    function largeRiceOrNoodleVariant(product)', '    function renderMenu()') +
     extract(pos, '    function cartLineKey(', '    function requiresSelection('), context);
@@ -34,6 +36,12 @@ test('Rice and Noodles select the large available size and retain its basket pri
   assert.equal(vm.runInContext('defaultVariant(state.menu[3].products[0]).id', context), 'large');
   assert.equal(vm.runInContext('defaultVariant(state.menu[3].products[1]).id', context), 'duck-large');
   assert.equal(vm.runInContext('defaultVariant(state.menu[3].products[2]).id', context), 'small');
+  state.category = 'vegan-category';
+  assert.equal(vm.runInContext('defaultVariant(state.menu[4].products[0]).id', context), 'large');
+  assert.equal(vm.runInContext('defaultVariant(state.menu[4].products[1]).id', context), 'vegan-large-0');
+  assert.equal(vm.runInContext('defaultVariant(state.menu[4].products[2]).id', context), 'vegan-large-1');
+  assert.equal(vm.runInContext('defaultVariant(state.menu[4].products[3]).id', context), 'fried-large');
+  assert.equal(vm.runInContext('defaultVariant(state.menu[4].products[4]).id', context), 'small');
   vm.runInContext('addToCart(state.menu[0].products[0], defaultVariant(state.menu[0].products[0]), [])', context);
   assert.equal(state.cart[0].variantId, 'large');
   assert.equal(state.cart[0].unit, 7.5);
