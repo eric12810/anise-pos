@@ -115,11 +115,13 @@ test('WEB card shows contact details; unpaid POS delivery can start and still sh
 
 test('website acceptance requires a delivery or collection time and keeps details read only', () => {
   const selected = [];
+  const mapped = [];
   const context = vm.createContext({
     element: (tag, text, className) => new Element(tag, text, className),
     money: {format: amount => `£${amount.toFixed(2)}`},
     createPaymentDropdown: () => ({toggle() {}}),
     acceptWebsiteOrder: (_order, minutes) => selected.push(minutes),
+    openDeliveryMap: (order, button) => mapped.push([order.orderNumber, button]),
     declineWebsiteOrder() {}, openAcceptance() {}, markPaid() {}, cancelOrder() {},
   });
   vm.runInContext(extract(queue, 'function deliveryPostcode(', 'function loadQueueMaps(') +
@@ -139,6 +141,14 @@ test('website acceptance requires a delivery or collection time and keeps detail
     assert.ok(nodes.some(node => node.textContent === 'Cash · Pending'));
     assert.ok(nodes.some(node => node.textContent === 'Decline order'));
     assert.ok(!nodes.some(node => node.textContent === 'Cancel order' || node.textContent === 'Accept order'));
+    const viewMap = nodes.find(node => node.textContent === 'View Map');
+    if (type === 'Delivery') {
+      assert.equal(viewMap.className, 'accept-map-button');
+      assert.equal(viewMap.attrs['aria-label'], 'View delivery map for order 1024');
+      assert.equal(nodes.find(node => node.className === 'accept-order-heading').children[1], viewMap);
+      viewMap.listeners.click();
+      assert.deepEqual(mapped.at(-1), [1024, viewMap]);
+    } else assert.equal(viewMap, undefined);
     const buttons = nodes.filter(node => node.className === 'accept-time-choice');
     assert.deepEqual(buttons.map(node => node.textContent), quick.map(minutes => `${minutes} min`));
     buttons[0].listeners.click();
