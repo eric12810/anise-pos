@@ -144,7 +144,16 @@ function buildOrderCard(order, id, compact = false, acceptance = false) {
                 card.classList.toggle('overdue', !overdue.hidden);
                 card.append(overdue);
             }
-            card.append(element('h3', '#' + order.orderNumber + ' · ' + order.source + ' · ' + order.orderType.toUpperCase()));
+            const heading = element('h3', '#' + order.orderNumber + ' · ' + order.source + ' · ' + order.orderType.toUpperCase());
+            if (acceptance && order.orderType === 'Delivery') {
+                const headingRow = element('div', undefined, 'accept-order-heading');
+                const viewMap = element('button', 'View Map', 'accept-map-button');
+                viewMap.type = 'button';
+                viewMap.setAttribute('aria-label', 'View delivery map for order ' + order.orderNumber);
+                viewMap.addEventListener('click', () => openDeliveryMap(order, viewMap));
+                headingRow.append(heading, viewMap);
+                card.append(headingRow);
+            } else card.append(heading);
             card.append(element('p', new Date(order.createdAtUtc).toLocaleString('en-GB') +
                 (order.status === 'Draft' ? ' · Draft' : ''), 'detail queue-private'));
             if (order.orderType === 'Delivery' && compact) {
