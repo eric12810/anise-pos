@@ -296,6 +296,15 @@ foreach (var to in statuses)
 }
 Console.WriteLine($"Passed {checks} transition checks, including skipped stages, repeats, terminal states and invalid status values.");
 
+if (!OrderQueueEndpoints.CanStartDelivery(OrderType.Delivery, OrderStatus.Ready, false, false) ||
+    !OrderQueueEndpoints.CanStartDelivery(OrderType.Delivery, OrderStatus.Ready, false, true) ||
+    !OrderQueueEndpoints.CanStartDelivery(OrderType.Delivery, OrderStatus.Ready, true, true) ||
+    OrderQueueEndpoints.CanStartDelivery(OrderType.Delivery, OrderStatus.Ready, true, false) ||
+    OrderQueueEndpoints.CanStartDelivery(OrderType.Collection, OrderStatus.Ready, false, false) ||
+    OrderQueueEndpoints.CanStartDelivery(OrderType.Delivery, OrderStatus.Preparing, false, false))
+    throw new Exception("Delivery handoff eligibility did not preserve unpaid POS cash delivery and website payment checks.");
+Console.WriteLine("Passed unpaid POS delivery handoff eligibility checks.");
+
 if (!StripePaymentEndpoints.IsConfirmedPayment("succeeded", "gbp", 1850, 18.50m) ||
     StripePaymentEndpoints.IsConfirmedPayment("processing", "gbp", 1850, 18.50m) ||
     StripePaymentEndpoints.IsConfirmedPayment("succeeded", "usd", 1850, 18.50m) ||

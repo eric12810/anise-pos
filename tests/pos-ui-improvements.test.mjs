@@ -1,0 +1,77 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import {fileURLToPath} from 'node:url';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const pos = fs.readFileSync(path.join(root, 'src/AnisePOS.Api/wwwroot/pos.html'), 'utf8');
+const queue = fs.readFileSync(path.join(root, 'src/AnisePOS.Api/wwwroot/orders.js'), 'utf8');
+
+function extract(source, start, end) {
+  const first = source.indexOf(start);
+  const last = source.indexOf(end, first);
+  assert.ok(first >= 0 && last > first);
+  return source.slice(first, last);
+}
+
+test('Rice and Noodles select the large available size and retain its basket price', () => {
+  const rice = {id: 'rice', variants: [{id: 'small', name: '500ml', price: 6}, {id: 'large', name: '750ml', price: 7.5}]};
+  const noodles = {id: 'noodles', variants: [{id: 'small', name: 'Small', price: 6}, {id: 'large', name: 'Large', price: 8}]};
+  const curry = {id: 'curry', variants: [{id: 'small', name: 'Small', price: 6}, {id: 'large', name: 'Large', price: 8}]};
+  const state = {menu: [{id: 'rice-category', name: 'Rice', products: [rice]}, {id: 'noodles-category', name: 'Noodles', products: [noodles]}, {id: 'curry-category', name: 'Curry', products: [curry]}], category: 'rice-category', cart: []};
+  const context = vm.createContext({state, renderCart() {}});
+  vm.runInContext(extract(pos, '    function defaultVariant(product)', '    function renderMenu()') +
+    extract(pos, '    function cartLineKey(', '    function requiresSelection('), context);
+  assert.equal(vm.runInContext('defaultVariant(state.menu[0].products[0]).id', context), 'large');
+  state.category = 'noodles-category';
+  assert.equal(vm.runInContext('defaultVariant(state.menu[1].products[0]).id', context), 'large');
+  state.category = 'curry-category';
+  assert.equal(vm.runInContext('defaultVariant(state.menu[2].products[0]).id', context), 'small');
+  state.category = 'rice-category';
+  vm.runInContext('addToCart(state.menu[0].products[0], defaultVariant(state.menu[0].products[0]), [])', context);
+  assert.equal(state.cart[0].variantId, 'large');
+  assert.equal(state.cart[0].unit, 7.5);
+  vm.runInContext('addToCart(state.menu[0].products[0], state.menu[0].products[0].variants[0], [])', context);
+  assert.equal(state.cart[1].unit, 6);
+});
+
+class Element {
+  constructor(tag, text, className) {
+    this.tag = tag; this.textContent = text || ''; this.className = className || '';
+    this.children = []; this.listeners = {}; this.attrs = {}; this.classList = {add() {}, toggle() {}};
+  }
+  append(...nodes) { this.children.push(...nodes); }
+  addEventListener(name, callback) { this.listeners[name] = callback; }
+  setAttribute(name, value) { this.attrs[name] = value; }
+}
+function all(node) { return [node, ...node.children.flatMap(all)]; }
+
+test('WEB card shows contact details; unpaid POS delivery can start and still shows Mark paid', () => {
+  const context = vm.createContext({
+    element: (tag, text, className) => new Element(tag, text, className),
+    money: {format: amount => `£${amount.toFixed(2)}`},
+    createPaymentDropdown: () => ({toggle() {}}),
+    markPaid() {}, startDelivery() {}, advance() {}, cancelOrder() {},
+  });
+  vm.runInContext(extract(queue, 'function deliveryPostcode(', 'function loadQueueMaps(') +
+    extract(queue, 'function buildOrderCard(', 'async function cancelOrder('), context);
+  const base = {orderNumber: 1024, orderType: 'Delivery', status: 'Ready', createdAtUtc: '2026-12-02T12:00:00Z',
+    customerPhone: '07123456789', deliveryAddress: 'NW1 8ET\n10 High Street\nLondon', total: 20,
+    paymentMethod: 'Cash', paymentStatus: 'Pending', lines: [], notes: null};
+  const web = vm.runInContext('buildOrderCard(order, "ready", true)', vm.createContext({...context, order: {...base, source: 'WEB', paymentProvider: 'WebsiteCash'}}));
+  const webNodes = all(web);
+  assert.equal(webNodes.find(node => node.tag === 'h3').textContent, '#1024 · WEB · DELIVERY');
+  assert.ok(webNodes.some(node => node.textContent === base.deliveryAddress));
+  assert.ok(webNodes.some(node => node.textContent === base.customerPhone));
+  assert.equal(webNodes.find(node => node.textContent === 'Start delivery').disabled, true);
+
+  const posOrder = {...base, source: 'POS', paymentProvider: null, orderNumber: 1025};
+  const posCard = vm.runInContext('buildOrderCard(order, "ready", true)', vm.createContext({...context, order: posOrder}));
+  const posNodes = all(posCard);
+  assert.equal(posNodes.find(node => node.tag === 'h3').textContent, '#1025 · POS · DELIVERY');
+  assert.notEqual(posNodes.find(node => node.textContent === 'Start delivery').disabled, true);
+  assert.ok(posNodes.some(node => node.textContent === 'Mark paid'));
+  assert.equal(posNodes.find(node => node.textContent === 'Mark completed').disabled, true);
+});

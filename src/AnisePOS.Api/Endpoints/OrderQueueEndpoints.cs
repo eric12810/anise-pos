@@ -17,6 +17,9 @@ public static class OrderQueueEndpoints
         _ => false
     };
 
+    public static bool CanStartDelivery(OrderType type, OrderStatus status, bool websiteOrder, bool paid) =>
+        type == OrderType.Delivery && status == OrderStatus.Ready && (!websiteOrder || paid);
+
     public static bool HasFullRefund(JsonElement session, string sessionId, decimal expectedAmount, bool liveMode = false)
     {
         return session.ValueKind == JsonValueKind.Object &&
@@ -59,7 +62,8 @@ public static class OrderQueueEndpoints
                 .Where(o => o.Status == OrderStatus.Draft || o.Status == OrderStatus.Placed ||
                     o.Status == OrderStatus.Accepted || o.Status == OrderStatus.Preparing || o.Status == OrderStatus.Ready)
                 .OrderBy(o => o.CreatedAtUtc).ThenBy(o => o.Id)
-                .Select(o => new QueueOrder(o.OrderNumber, o.Status, o.OrderType, o.CreatedAtUtc,
+                .Select(o => new QueueOrder(o.OrderNumber, o.Status, o.OrderType,
+                    o.Payments.Any(p => p.Provider == "WebsiteCash" || p.Provider == "StripeCheckout") ? "WEB" : "POS", o.CreatedAtUtc,
                     o.CustomerName, o.CustomerPhone, o.DeliveryAddress, o.Notes, o.EstimatedAtUtc, o.Total,
                     o.Payments.OrderByDescending(p => p.CreatedAtUtc).Select(p => (PaymentMethod?)p.Method).FirstOrDefault(),
                     o.Payments.OrderByDescending(p => p.CreatedAtUtc).Select(p => (PaymentStatus?)p.Status).FirstOrDefault(),
@@ -197,8 +201,10 @@ public static class OrderQueueEndpoints
             if (order is null) return Results.NotFound();
             if (order.OrderType != OrderType.Delivery || order.Status != OrderStatus.Ready)
                 return Results.Conflict(new { message = "Only ready delivery orders can start delivery." });
-            if (!await db.Payments.AnyAsync(p => p.OrderId == order.Id && p.Status == PaymentStatus.Paid && p.Amount >= order.Total, ct))
-                return Results.Conflict(new { message = "Mark payment as paid before handing over this order." });
+            var websiteOrder = await db.Payments.AnyAsync(p => p.OrderId == order.Id && (p.Provider == "WebsiteCash" || p.Provider == "StripeCheckout"), ct);
+            var paid = await db.Payments.AnyAsync(p => p.OrderId == order.Id && p.Status == PaymentStatus.Paid && p.Amount >= order.Total, ct);
+            if (!CanStartDelivery(order.OrderType, order.Status, websiteOrder, paid))
+                return Results.Conflict(new { message = "Mark the website payment as paid before starting delivery." });
             var existing = await db.WebsiteConfirmations.FirstOrDefaultAsync(c => c.OrderId == order.Id && c.Kind == "DeliveryStarted", ct);
             if (existing is not null) return Results.Ok(new { state = existing.State });
             // Tracking reads this marker for both current and historical delivery orders.
@@ -271,7 +277,7 @@ public sealed record ChangePaymentMethod(PaymentMethod Method);
 public sealed record AcceptWebsiteOrder(DateTimeOffset EstimatedAtUtc);
 
 public sealed record QueueLine(string ProductName, string VariantName, int Quantity, string? Notes, List<string> Modifiers);
-public sealed record QueueOrder(long OrderNumber, OrderStatus Status, OrderType OrderType,
+public sealed record QueueOrder(long OrderNumber, OrderStatus Status, OrderType OrderType, string Source,
     DateTimeOffset CreatedAtUtc, string? CustomerName, string? CustomerPhone,
     string? DeliveryAddress, string? Notes, DateTimeOffset? EstimatedAtUtc, decimal Total, PaymentMethod? PaymentMethod,
     PaymentStatus? PaymentStatus, string? PaymentProvider, bool HasPaymentReference, string? DeliveryNotificationState, List<QueueLine> Lines);

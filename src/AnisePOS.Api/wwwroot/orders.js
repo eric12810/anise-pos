@@ -29,6 +29,12 @@ const detailDialog = document.querySelector('#order-detail-dialog');
 const detailContent = document.querySelector('#order-detail-content');
 const detailStatus = document.querySelector('#order-detail-status');
 const cancelDialog = document.querySelector('#cancel-dialog'), cancelError = document.querySelector('#cancel-error'), cancelConfirm = document.querySelector('#cancel-confirm');
+const mapDialog = document.querySelector('#delivery-map-dialog');
+let mapsPromise;
+let mapReturnFocus;
+let mapRequestVersion = 0;
+document.querySelector('#delivery-map-close').addEventListener('click', () => mapDialog.close());
+mapDialog.addEventListener('close', () => { mapRequestVersion++; document.querySelector('#delivery-map-canvas').replaceChildren(); mapReturnFocus?.focus(); });
 let cancellingOrder = null;
 document.querySelector('#order-detail-close').addEventListener('click', () => detailDialog.close());
 detailDialog.addEventListener('close', () => { closePaymentDropdown(); detailContent.replaceChildren(); load(); });
@@ -39,6 +45,53 @@ function deliveryPostcode(address) {
     if (!match) return null;
     const compact = match[0].replace(/\s/g, '');
     return compact.slice(0, -3) + ' ' + compact.slice(-3);
+}
+function loadQueueMaps() {
+    if (mapsPromise) return mapsPromise;
+    mapsPromise = fetch('/api/orders/google-maps-config', {credentials: 'same-origin', cache: 'no-store'})
+        .then(response => { if (!response.ok) throw new Error('Map configuration unavailable.'); return response.json(); })
+        .then(config => new Promise((resolve, reject) => {
+            if (!config.browserKey) { reject(new Error('Map is not configured on this POS.')); return; }
+            const callback = '__aniseQueueMapsReady';
+            const script = document.createElement('script');
+            const timeout = setTimeout(() => finish(new Error('Map loading timed out.')), 15000);
+            function finish(error) { clearTimeout(timeout); delete window[callback]; if (error) reject(error); else resolve(); }
+            window[callback] = () => finish(window.google?.maps ? null : new Error('Map could not load.'));
+            script.src = 'https://maps.googleapis.com/maps/api/js?key=' + encodeURIComponent(config.browserKey) + '&loading=async&v=weekly&callback=' + callback;
+            script.onerror = () => finish(new Error('Map could not load.'));
+            document.head.append(script);
+        })).catch(error => { mapsPromise = null; throw error; });
+    return mapsPromise;
+}
+async function openDeliveryMap(order, button) {
+    const requestVersion = ++mapRequestVersion;
+    const address = order.deliveryAddress?.trim() || '';
+    const postcode = deliveryPostcode(address);
+    const street = address.replace(/\b(?:GIR\s*0AA|[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2})\b/i, '').replace(/^[\s,]+|[\s,]+$/g, '').trim();
+    mapReturnFocus = button;
+    document.querySelector('#delivery-map-address').textContent = address || 'Delivery address unavailable';
+    const status = document.querySelector('#delivery-map-status');
+    status.textContent = 'Loading map…';
+    document.querySelector('#delivery-map-canvas').replaceChildren();
+    mapDialog.showModal();
+    if (!postcode || !street) {
+        status.textContent = 'A full delivery address and postcode are needed to show a marker.';
+        return;
+    }
+    try {
+        await loadQueueMaps();
+        if (!mapDialog.open || requestVersion !== mapRequestVersion) return;
+        const geocoder = new google.maps.Geocoder();
+        const results = await geocoder.geocode({address: street.replace(/\s+/g, ', ') + ', ' + postcode + ', United Kingdom'});
+        if (!mapDialog.open || requestVersion !== mapRequestVersion) return;
+        const location = results.results?.[0]?.geometry?.location;
+        if (!location) throw new Error('Address could not be located. Check the address on the order.');
+        const map = new google.maps.Map(document.querySelector('#delivery-map-canvas'), {center: location, zoom: 16, mapTypeControl: false, streetViewControl: false, fullscreenControl: false});
+        new google.maps.Marker({map, position: location, title: address});
+        status.textContent = '';
+    } catch (error) {
+        if (mapDialog.open && requestVersion === mapRequestVersion) status.textContent = error.message || 'Map unavailable. Check the address on the order.';
+    }
 }
 async function enableOrderSound() {
     try {
@@ -108,11 +161,14 @@ function buildOrderCard(order, id, compact = false) {
                 card.classList.toggle('overdue', !overdue.hidden);
                 card.append(overdue);
             }
-            card.append(element('h3', '#' + order.orderNumber + ' · ' + order.orderType));
+            card.append(element('h3', '#' + order.orderNumber + ' · ' + order.source + ' · ' + order.orderType.toUpperCase()));
             card.append(element('p', new Date(order.createdAtUtc).toLocaleString('en-GB') +
                 (order.status === 'Draft' ? ' · Draft' : ''), 'detail queue-private'));
-            if (order.orderType === 'Delivery' && compact) card.append(element('p', deliveryPostcode(order.deliveryAddress) || 'Postcode unavailable', 'detail'));
             const websiteOrder = ['WebsiteCash', 'StripeCheckout'].includes(order.paymentProvider);
+            if (order.orderType === 'Delivery' && compact) {
+                card.append(element('p', websiteOrder ? (order.deliveryAddress?.trim() || 'Delivery address unavailable') : (deliveryPostcode(order.deliveryAddress) || 'Postcode unavailable'), 'detail'));
+                if (websiteOrder) card.append(element('p', order.customerPhone?.trim() || 'Telephone unavailable', 'detail'));
+            }
             if (websiteOrder && order.status === 'Placed') card.append(element('p', 'Website order · awaiting acceptance', 'note'));
             if (websiteOrder && order.status === 'Accepted') card.append(element('p', 'Website order · accepted', 'note'));
             if (order.estimatedAtUtc) card.append(element('p', 'Estimated ' + order.orderType.toLowerCase() + ': ' + new Date(order.estimatedAtUtc).toLocaleTimeString('en-GB', {hour: '2-digit', minute: '2-digit'}), 'detail'));
@@ -145,7 +201,7 @@ function buildOrderCard(order, id, compact = false) {
                         change.setAttribute('aria-label', 'Order ' + order.orderNumber + ': change payment method');
                         change.setAttribute('aria-haspopup', 'menu');
                         change.setAttribute('aria-expanded', 'false');
-                        const dropdown = createPaymentDropdown(change, ['Cash', 'SumUp', 'Card', 'Stripe'],
+                        const dropdown = createPaymentDropdown(change, ['Cash', 'SumUp', 'Stripe'],
                             () => order.paymentMethod, method => { if (method !== order.paymentMethod) changePaymentMethod(order, method); });
                         change.addEventListener('click', () => dropdown.toggle());
                         receipts.append(change);
@@ -197,7 +253,7 @@ function buildOrderCard(order, id, compact = false) {
                         card.append(element('p', 'Delivery started', 'detail'));
                     } else {
                         const start = element('button', 'Start delivery', 'payment-action');
-                        if (order.paymentStatus !== 'Paid') { start.disabled = true; start.classList.add('completion-unpaid'); card.append(element('p', 'Mark payment as paid before starting delivery.', 'note')); }
+                        if (websiteOrder && order.paymentStatus !== 'Paid') { start.disabled = true; start.classList.add('completion-unpaid'); card.append(element('p', 'Mark website payment as paid before starting delivery.', 'note')); }
                         start.setAttribute('aria-label', 'Order ' + order.orderNumber + ': start delivery');
                         start.addEventListener('click', () => startDelivery(order));
                         card.append(start);
@@ -257,7 +313,16 @@ function render(orders) {
             const heading = card.querySelector('h3');
             const headingRow = element('div', undefined, 'queue-card-heading');
             card.insertBefore(headingRow, heading);
-            headingRow.append(heading, open);
+            const actions = element('div', undefined, 'queue-card-actions');
+            actions.append(open);
+            if (order.orderType === 'Delivery') {
+                const viewMap = element('button', 'View Map', 'open-hint');
+                viewMap.type = 'button';
+                viewMap.setAttribute('aria-label', 'View map for order ' + order.orderNumber);
+                viewMap.addEventListener('click', () => openDeliveryMap(order, viewMap));
+                actions.append(viewMap);
+            }
+            headingRow.append(heading, actions);
             card.addEventListener('click', event => {
                 if (!event.target.closest('button, a, input, select, textarea, form, label')) openDetails();
             });
