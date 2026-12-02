@@ -41,13 +41,10 @@
     }
 
     function endOfDayLines(amounts,manual){
-      const delivery=manual.justEatCard+manual.justEatCash+manual.uberEats+manual.deliveroo;
-      const website=amounts.websiteCard+amounts.websiteCash;
-      // POS Card is deliberately summary-only; manual Stripe replaces recorded POS Stripe.
-      const pos=amounts.posCash+amounts.sumUp+amounts.posCard+manual.externalStripe;
-      const cash=manual.justEatCash+amounts.websiteCash+amounts.posCash;
-      const card=delivery-manual.justEatCash+amounts.websiteCard+amounts.sumUp+amounts.posCard+manual.externalStripe;
-      return {individual:[['Just Eat Card',manual.justEatCard],['Just Eat Cash',manual.justEatCash],['Uber Eats',manual.uberEats],['Deliveroo',manual.deliveroo],['SumUp',amounts.sumUp],['Website Card',amounts.websiteCard],['Website Cash',amounts.websiteCash],['POS Cash',amounts.posCash],['Stripe',manual.externalStripe]],summary:[['Delivery Platform',delivery],['POS',pos],['Website',website],['Cash',cash],['Card',card]]};
+      const pounds=values=>values.reduce((sum,value)=>sum+Math.round(value*100),0)/100;
+      const cash=pounds([manual.justEatCash,amounts.websiteCash,amounts.posCash]);
+      const individual=[['Just Eat Card',manual.justEatCard],['Just Eat Cash',manual.justEatCash],['Uber Eats',manual.uberEats],['Deliveroo',manual.deliveroo],['Website Card',amounts.websiteCard],['Website Cash',amounts.websiteCash],['SumUp',amounts.sumUp],['POS Cash',amounts.posCash],['Stripe',manual.externalStripe]];
+      return {individual,summary:[['Total',pounds(individual.map(([,value])=>value))],['Cash',cash]]};
     }
     function endOfDayEpsonContent(date,lines){
       const width=560,margin=10,parts=[];
@@ -65,8 +62,9 @@
       function space(height=14){image(height,()=>{})}
       centred('ANISE',40,true);centred('END OF DAY',34,true);centred(date,27);space(12);
       lines.individual.forEach(([label,value])=>row(label,value));
-      separator();
-      lines.summary.forEach(([label,value])=>row(label,value,true));
+      const visibleSummary=lines.summary.filter(([,value])=>nonZero(value));
+      if(visibleSummary.length)separator();
+      visibleSummary.forEach(([label,value])=>{row(label,value,true);separator()});
       space(28);parts.push('<text>\n\n\n</text><cut type="feed"/>');
       return parts.join('');
     }
@@ -112,7 +110,8 @@
         printButton.disabled=false;
         document.title='Anise — End of day '+input.date;
         const rows=items=>items.map(([label,value])=>reportRow(label,value)).join('');
-        reportTarget.innerHTML=`<h1>ANISE</h1><h2>END OF DAY</h2><p class="meta">${date}</p><div>${rows(lines.individual)}</div><section class="section">${rows(lines.summary)}</section><p class="footer">Printed ${new Date().toLocaleString('en-GB')}</p>`;
+        const summaryRows=lines.summary.map(([label,value])=>reportRow(label,value,'grand')).join('');
+        reportTarget.innerHTML=`<h1>ANISE</h1><h2>END OF DAY</h2><p class="meta">${date}</p><div>${rows(lines.individual)}</div>${summaryRows?`<section class="section">${summaryRows}</section>`:''}`;
       }catch{reportTarget.innerHTML='<p class="error">Could not load the AnisePOS totals for this date.</p>'}
     })();
   </script>
