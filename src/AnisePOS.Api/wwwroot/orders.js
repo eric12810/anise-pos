@@ -21,53 +21,87 @@ const refresh = document.querySelector('#refresh');
 const money = new Intl.NumberFormat('en-GB', { style: 'currency', currency: 'GBP' });
 let loading = false;
 let saving = false;
-let soundContext = null;
-const selectedOrderSound = 'happy-bells';
-let awaitingOrders = false;
-const soundStatus = document.querySelector('#sound-status');
 const detailDialog = document.querySelector('#order-detail-dialog');
 const detailContent = document.querySelector('#order-detail-content');
 const detailStatus = document.querySelector('#order-detail-status');
+const acceptanceDialog = document.querySelector('#order-acceptance-dialog');
+const acceptanceContent = document.querySelector('#order-acceptance-content');
+const acceptanceStatus = document.querySelector('#order-acceptance-status');
 const cancelDialog = document.querySelector('#cancel-dialog'), cancelError = document.querySelector('#cancel-error'), cancelConfirm = document.querySelector('#cancel-confirm');
+const mapDialog = document.querySelector('#delivery-map-dialog');
+let mapsPromise;
+let mapReturnFocus;
+let mapRequestVersion = 0;
+document.querySelector('#delivery-map-close').addEventListener('click', () => mapDialog.close());
+mapDialog.addEventListener('close', () => { mapRequestVersion++; document.querySelector('#delivery-map-canvas').replaceChildren(); mapReturnFocus?.focus(); });
 let cancellingOrder = null;
 document.querySelector('#order-detail-close').addEventListener('click', () => detailDialog.close());
 detailDialog.addEventListener('close', () => { closePaymentDropdown(); detailContent.replaceChildren(); load(); });
 new MutationObserver(() => { if (detailDialog.open) detailStatus.textContent = message.textContent; }).observe(message, {childList: true, characterData: true, subtree: true});
 function closeOrderDetails() { if (detailDialog.open) detailDialog.close(); }
+document.querySelector('#order-acceptance-close').addEventListener('click', () => acceptanceDialog.close());
+acceptanceDialog.addEventListener('cancel', event => { if (saving) event.preventDefault(); });
+acceptanceDialog.addEventListener('close', () => { acceptanceContent.replaceChildren(); acceptanceStatus.textContent = ''; load(); });
+function openAcceptance(order, button) {
+    closePaymentDropdown();
+    acceptanceStatus.textContent = '';
+    acceptanceContent.replaceChildren(buildOrderCard(order, 'new', false, true));
+    acceptanceDialog.showModal();
+    acceptanceDialog.addEventListener('close', () => button.focus(), {once: true});
+}
 function deliveryPostcode(address) {
     const match = String(address || '').toUpperCase().match(/\b(?:GIR\s*0AA|[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2})\b/);
     if (!match) return null;
     const compact = match[0].replace(/\s/g, '');
     return compact.slice(0, -3) + ' ' + compact.slice(-3);
 }
-async function enableOrderSound() {
+function loadQueueMaps() {
+    if (mapsPromise) return mapsPromise;
+    mapsPromise = fetch('/api/orders/google-maps-config', {credentials: 'same-origin', cache: 'no-store'})
+        .then(response => { if (!response.ok) throw new Error('Map configuration unavailable.'); return response.json(); })
+        .then(config => new Promise((resolve, reject) => {
+            if (!config.browserKey) { reject(new Error('Map is not configured on this POS.')); return; }
+            const callback = '__aniseQueueMapsReady';
+            const script = document.createElement('script');
+            const timeout = setTimeout(() => finish(new Error('Map loading timed out.')), 15000);
+            function finish(error) { clearTimeout(timeout); delete window[callback]; if (error) reject(error); else resolve(); }
+            window[callback] = () => finish(window.google?.maps ? null : new Error('Map could not load.'));
+            script.src = 'https://maps.googleapis.com/maps/api/js?key=' + encodeURIComponent(config.browserKey) + '&loading=async&v=weekly&callback=' + callback;
+            script.onerror = () => finish(new Error('Map could not load.'));
+            document.head.append(script);
+        })).catch(error => { mapsPromise = null; throw error; });
+    return mapsPromise;
+}
+async function openDeliveryMap(order, button) {
+    const requestVersion = ++mapRequestVersion;
+    const address = order.deliveryAddress?.trim() || '';
+    const postcode = deliveryPostcode(address);
+    const street = address.replace(/\b(?:GIR\s*0AA|[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2})\b/i, '').replace(/^[\s,]+|[\s,]+$/g, '').trim();
+    mapReturnFocus = button;
+    document.querySelector('#delivery-map-address').textContent = address || 'Delivery address unavailable';
+    const status = document.querySelector('#delivery-map-status');
+    status.textContent = 'Loading map…';
+    document.querySelector('#delivery-map-canvas').replaceChildren();
+    mapDialog.showModal();
+    if (!postcode || !street) {
+        status.textContent = 'A full delivery address and postcode are needed to show a marker.';
+        return;
+    }
     try {
-        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-        if (!AudioContextClass) throw new Error();
-        if (!soundContext || soundContext.state === 'closed') soundContext = new AudioContextClass();
-        if (soundContext.state !== 'running') await soundContext.resume();
-        soundStatus.textContent = soundContext.state === 'running' ? 'Order sound is on.' : 'Tap anywhere on this page to enable order sound.';
-    } catch (_) {
-        soundStatus.textContent = 'Order sound is unavailable. Check your browser and device sound settings.';
+        await loadQueueMaps();
+        if (!mapDialog.open || requestVersion !== mapRequestVersion) return;
+        const geocoder = new google.maps.Geocoder();
+        const results = await geocoder.geocode({address: street.replace(/\s+/g, ', ') + ', ' + postcode + ', United Kingdom'});
+        if (!mapDialog.open || requestVersion !== mapRequestVersion) return;
+        const location = results.results?.[0]?.geometry?.location;
+        if (!location) throw new Error('Address could not be located. Check the address on the order.');
+        const map = new google.maps.Map(document.querySelector('#delivery-map-canvas'), {center: location, zoom: 16, mapTypeControl: false, streetViewControl: false, fullscreenControl: false});
+        new google.maps.Marker({map, position: location, title: address});
+        status.textContent = '';
+    } catch (error) {
+        if (mapDialog.open && requestVersion === mapRequestVersion) status.textContent = error.message || 'Map unavailable. Check the address on the order.';
     }
 }
-
-function playOrderSound() { return playSelectedOrderSound(soundContext, selectedOrderSound); }
-
-function checkNewWebsiteOrders(orders) {
-    const wasAwaiting = awaitingOrders;
-    awaitingOrders = orders.some(order => order.status === 'Placed' && ['WebsiteCash', 'StripeCheckout'].includes(order.paymentProvider));
-    if (awaitingOrders && !wasAwaiting && !playOrderSound()) soundStatus.textContent = 'Tap anywhere on this page to enable order sound.';
-}
-
-document.addEventListener('pointerdown', enableOrderSound);
-document.addEventListener('keydown', enableOrderSound);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) enableOrderSound(); });
-enableOrderSound();
-setInterval(() => {
-    if (awaitingOrders && !playOrderSound()) soundStatus.textContent = 'Tap anywhere on this page to enable order sound.';
-}, 3000);
-
 function element(tag, text, className) {
     const node = document.createElement(tag);
     if (text !== undefined) node.textContent = text;
@@ -98,9 +132,11 @@ async function request(url, options = {}) {
     return response.json();
 }
 
-function buildOrderCard(order, id, compact = false) {
+function buildOrderCard(order, id, compact = false, acceptance = false) {
             const card = element('article', undefined, compact ? 'card queue-summary' : 'card');
-            const estimatedTime = Date.parse(order.estimatedAtUtc);
+            const websiteOrder = ['WebsiteCash', 'StripeCheckout'].includes(order.paymentProvider);
+            const awaitingWebsiteAcceptance = websiteOrder && order.status === 'Placed';
+            const estimatedTime = awaitingWebsiteAcceptance ? NaN : Date.parse(order.estimatedAtUtc);
             if (Number.isFinite(estimatedTime)) {
                 card.dataset.estimatedTime = String(estimatedTime);
                 const overdue = element('p', 'Past estimated time', 'overdue-label');
@@ -108,14 +144,25 @@ function buildOrderCard(order, id, compact = false) {
                 card.classList.toggle('overdue', !overdue.hidden);
                 card.append(overdue);
             }
-            card.append(element('h3', '#' + order.orderNumber + ' · ' + order.orderType));
+            const heading = element('h3', '#' + order.orderNumber + ' · ' + order.source + ' · ' + order.orderType.toUpperCase());
+            if (acceptance && order.orderType === 'Delivery') {
+                const headingRow = element('div', undefined, 'accept-order-heading');
+                const viewMap = element('button', 'View Map', 'accept-map-button');
+                viewMap.type = 'button';
+                viewMap.setAttribute('aria-label', 'View delivery map for order ' + order.orderNumber);
+                viewMap.addEventListener('click', () => openDeliveryMap(order, viewMap));
+                headingRow.append(heading, viewMap);
+                card.append(headingRow);
+            } else card.append(heading);
             card.append(element('p', new Date(order.createdAtUtc).toLocaleString('en-GB') +
                 (order.status === 'Draft' ? ' · Draft' : ''), 'detail queue-private'));
-            if (order.orderType === 'Delivery' && compact) card.append(element('p', deliveryPostcode(order.deliveryAddress) || 'Postcode unavailable', 'detail'));
-            const websiteOrder = ['WebsiteCash', 'StripeCheckout'].includes(order.paymentProvider);
+            if (order.orderType === 'Delivery' && compact) {
+                card.append(element('p', websiteOrder ? (order.deliveryAddress?.trim() || 'Delivery address unavailable') : (deliveryPostcode(order.deliveryAddress) || 'Postcode unavailable'), 'detail'));
+                if (websiteOrder) card.append(element('p', order.customerPhone?.trim() || 'Telephone unavailable', 'detail'));
+            }
             if (websiteOrder && order.status === 'Placed') card.append(element('p', 'Website order · awaiting acceptance', 'note'));
             if (websiteOrder && order.status === 'Accepted') card.append(element('p', 'Website order · accepted', 'note'));
-            if (order.estimatedAtUtc) card.append(element('p', 'Estimated ' + order.orderType.toLowerCase() + ': ' + new Date(order.estimatedAtUtc).toLocaleTimeString('en-GB', {hour: '2-digit', minute: '2-digit'}), 'detail'));
+            if (order.estimatedAtUtc && !awaitingWebsiteAcceptance) card.append(element('p', 'Estimated ' + order.orderType.toLowerCase() + ': ' + new Date(order.estimatedAtUtc).toLocaleTimeString('en-GB', {hour: '2-digit', minute: '2-digit'}), 'detail'));
             if (order.customerName) card.append(element('p', order.customerName, 'queue-private'));
             if (order.customerPhone) card.append(element('p', order.customerPhone, 'detail queue-private'));
             if (order.orderType === 'Delivery' && order.deliveryAddress)
@@ -135,6 +182,7 @@ function buildOrderCard(order, id, compact = false) {
             receipt.href = '/receipt.html?order=' + order.orderNumber + '&type=customer';
             receipts.append(receipt);
             const paymentActions = [];
+            if (acceptance) card.append(element('h3', 'Payment Method'));
             if (order.paymentMethod) {
                 card.append(element('p', order.paymentMethod + ' · ' + order.paymentStatus, 'payment ' + order.paymentStatus.toLowerCase()));
                 if (order.paymentStatus === 'Pending' || order.paymentStatus === 'Authorised') {
@@ -145,12 +193,12 @@ function buildOrderCard(order, id, compact = false) {
                         change.setAttribute('aria-label', 'Order ' + order.orderNumber + ': change payment method');
                         change.setAttribute('aria-haspopup', 'menu');
                         change.setAttribute('aria-expanded', 'false');
-                        const dropdown = createPaymentDropdown(change, ['Cash', 'SumUp', 'Card', 'Stripe'],
+                        const dropdown = createPaymentDropdown(change, ['Cash', 'SumUp', 'Stripe'],
                             () => order.paymentMethod, method => { if (method !== order.paymentMethod) changePaymentMethod(order, method); });
                         change.addEventListener('click', () => dropdown.toggle());
                         receipts.append(change);
                     }
-                    if (stripePayment) {
+                    if (stripePayment && !acceptance) {
                         card.append(element('p', 'Previous sandbox payment. Check its record in Stripe test mode.', 'note'));
                     } else {
                         const paid = element('button', 'Mark paid', 'payment-action');
@@ -160,44 +208,54 @@ function buildOrderCard(order, id, compact = false) {
                     }
                 }
             } else card.append(element('p', 'Payment not recorded', 'payment missing'));
-            card.append(receipts, ...paymentActions);
-            if (!compact && !['Completed', 'Cancelled', 'Refunded'].includes(order.status)) {
+            if (!acceptance) {
+                if (awaitingWebsiteAcceptance && !compact) receipts.replaceChildren(receipt);
+                card.append(receipts, ...(awaitingWebsiteAcceptance && !compact ? [] : paymentActions));
+            }
+            if (!compact && !acceptance && !awaitingWebsiteAcceptance && !['Completed', 'Cancelled', 'Refunded'].includes(order.status)) {
                 const cancel = element('button', 'Cancel order', 'decline-order');
                 cancel.type = 'button'; cancel.addEventListener('click', () => cancelOrder(order)); card.append(cancel);
             }
             if (websiteOrder && order.status === 'Placed') {
-                const acceptForm = element('form', undefined, 'accept-form');
-                const label = element('label', 'Minutes until ' + (order.orderType === 'Delivery' ? 'delivery' : 'collection'));
-                const estimate = element('select', undefined, 'eta-wheel');
-                const existingEta = order.estimatedAtUtc && Number.isFinite(Date.parse(order.estimatedAtUtc)) ? new Date(order.estimatedAtUtc) : null;
-                const initialMinutes = existingEta ? Math.max(1, Math.ceil((existingEta.getTime() - Date.now()) / 60000)) : (order.orderType === 'Delivery' ? 30 : 15);
-                for (let minutes = 5; minutes <= 240; minutes += 5) {
-                    const option = element('option', minutes + ' min'); option.value = String(minutes); estimate.append(option);
+                if (acceptance) {
+                    const isDelivery = order.orderType === 'Delivery';
+                    const section = element('section', undefined, 'accept-time');
+                    section.append(element('h3', isDelivery ? 'Estimated Delivery Time' : 'Estimated Collection Time'));
+                    const choices = element('div', undefined, 'accept-time-choices');
+                    for (const minutes of (isDelivery ? [30, 45, 60] : [15, 20, 30])) {
+                        const choice = element('button', minutes + ' min', 'accept-time-choice');
+                        choice.type = 'button'; choice.disabled = order.paymentStatus === 'RefundPending';
+                        choice.addEventListener('click', () => acceptWebsiteOrder(order, minutes));
+                        choices.append(choice);
+                    }
+                    section.append(choices);
+                    const label = element('label', 'Longer ' + (isDelivery ? 'delivery' : 'collection') + ' time');
+                    const estimate = element('select', undefined, 'eta-wheel');
+                    const placeholder = element('option', 'Choose a longer time');
+                    placeholder.value = ''; placeholder.disabled = true; placeholder.selected = true;
+                    estimate.append(placeholder);
+                    for (let minutes = isDelivery ? 70 : 35; minutes <= 240; minutes += isDelivery ? 10 : 5) {
+                        const option = element('option', minutes + ' min'); option.value = String(minutes); estimate.append(option);
+                    }
+                    estimate.disabled = order.paymentStatus === 'RefundPending';
+                    estimate.addEventListener('change', () => { if (estimate.value) acceptWebsiteOrder(order, Number(estimate.value)); });
+                    label.append(estimate); section.append(label);
+                    card.append(section);
+                    const decline = element('button', 'Decline order', 'decline-order'); decline.type = 'button';
+                    decline.addEventListener('click', () => declineWebsiteOrder(order)); card.append(decline);
+                    if (order.paymentProvider === 'StripeCheckout') card.append(element('p', order.paymentStatus === 'RefundPending' ? 'Refund is being checked. Retry decline to finish; this order cannot be accepted.' : 'Declining automatically refunds the full card payment.', 'detail'));
+                } else if (compact) {
+                    const accept = element('button', 'Accept order', 'advance');
+                    accept.type = 'button'; accept.disabled = order.paymentStatus === 'RefundPending';
+                    accept.addEventListener('click', () => openAcceptance(order, accept)); card.append(accept);
                 }
-                if (existingEta && (initialMinutes % 5 || initialMinutes > 240)) {
-                    const option = element('option', initialMinutes + ' min · current'); option.value = String(initialMinutes);
-                    estimate.insertBefore(option, [...estimate.options].find(item => Number(item.value) > initialMinutes) || null);
-                }
-                estimate.value = String(initialMinutes);
-                estimate.setAttribute('aria-label', 'Minutes until ' + order.orderType.toLowerCase() + ' for order ' + order.orderNumber);
-                label.append(estimate); acceptForm.append(label);
-                const chosen = element('p', '', 'detail'); acceptForm.append(chosen);
-                let changed = false;
-                estimate.addEventListener('change', () => { changed = true; chosen.textContent = 'Accept with ETA: ' + new Date(Date.now() + Number(estimate.value) * 60000).toLocaleTimeString('en-GB', {hour:'2-digit', minute:'2-digit'}); });
-                chosen.textContent = existingEta ? 'Current ETA: ' + existingEta.toLocaleTimeString('en-GB', {hour:'2-digit', minute:'2-digit'}) + ' · kept unless changed' : 'Default ETA: ' + estimate.value + ' minutes';
-                const accept = element('button', 'Accept order', 'advance'); accept.type = 'submit'; accept.disabled = order.paymentStatus === 'RefundPending'; acceptForm.append(accept);
-                acceptForm.addEventListener('submit', event => { event.preventDefault(); if (acceptForm.reportValidity()) acceptWebsiteOrder(order, estimate.value, changed ? null : existingEta); });
-                const decline = element('button', 'Decline order', 'decline-order'); decline.type = 'button';
-                decline.addEventListener('click', () => declineWebsiteOrder(order));
-                card.append(acceptForm, decline);
-                if (order.paymentProvider === 'StripeCheckout') card.append(element('p', order.paymentStatus === 'RefundPending' ? 'Refund is being checked. Retry decline to finish; this order cannot be accepted.' : 'Declining automatically refunds the full card payment.', 'detail'));
             } else {
                 if (id === 'ready' && order.orderType === 'Delivery') {
                     if (order.deliveryNotificationState) {
                         card.append(element('p', 'Delivery started', 'detail'));
                     } else {
                         const start = element('button', 'Start delivery', 'payment-action');
-                        if (order.paymentStatus !== 'Paid') { start.disabled = true; start.classList.add('completion-unpaid'); card.append(element('p', 'Mark payment as paid before starting delivery.', 'note')); }
+                        if (websiteOrder && order.paymentStatus !== 'Paid') { start.disabled = true; start.classList.add('completion-unpaid'); card.append(element('p', 'Mark website payment as paid before starting delivery.', 'note')); }
                         start.setAttribute('aria-label', 'Order ' + order.orderNumber + ': start delivery');
                         start.addEventListener('click', () => startDelivery(order));
                         card.append(start);
@@ -257,7 +315,16 @@ function render(orders) {
             const heading = card.querySelector('h3');
             const headingRow = element('div', undefined, 'queue-card-heading');
             card.insertBefore(headingRow, heading);
-            headingRow.append(heading, open);
+            const actions = element('div', undefined, 'queue-card-actions');
+            actions.append(open);
+            if (order.orderType === 'Delivery') {
+                const viewMap = element('button', 'View Map', 'open-hint');
+                viewMap.type = 'button';
+                viewMap.setAttribute('aria-label', 'View map for order ' + order.orderNumber);
+                viewMap.addEventListener('click', () => openDeliveryMap(order, viewMap));
+                actions.append(viewMap);
+            }
+            headingRow.append(heading, actions);
             card.addEventListener('click', event => {
                 if (!event.target.closest('button, a, input, select, textarea, form, label')) openDetails();
             });
@@ -272,7 +339,6 @@ async function load() {
     refresh.disabled = true;
     try {
         const orders = await request('/api/order-queue');
-        checkNewWebsiteOrders(orders);
         const editing = document.activeElement?.matches('input, textarea, select, [contenteditable="true"]') || document.querySelector('dialog[open]:not(#order-detail-dialog), .modal-backdrop.open');
         if (!editing) render(orders);
         updated.textContent = 'Updated ' + new Date().toLocaleTimeString('en-GB') + ' · refreshes every 15 seconds';
@@ -301,19 +367,21 @@ function printerContent(order){ return receiptPrinterContent(order); }
       } catch {return false;}
     }
 
-async function acceptWebsiteOrder(order, estimate, existingEta = null) {
-    if (saving || loading) return;
+async function acceptWebsiteOrder(order, estimate) {
+    if (saving) return;
     const minutes = Number(estimate);
-    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 10080) { message.textContent = 'Enter a whole number of minutes between 1 and 10080.'; return; }
-    const at = existingEta && existingEta > new Date() ? existingEta : new Date(Date.now() + minutes * 60000);
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 240) { acceptanceStatus.textContent = 'Choose a valid estimated time.'; return; }
+    const at = new Date(Date.now() + minutes * 60000);
     saving = true;
+    acceptanceStatus.textContent = 'Accepting order…';
+    acceptanceContent.querySelectorAll('.accept-time-choice, .eta-wheel, .decline-order').forEach(control => control.disabled = true);
+    document.querySelector('#order-acceptance-close').disabled = true;
     try {
         await request('/api/order-queue/' + order.orderNumber + '/accept', {
             method: 'POST', headers: {'Content-Type': 'application/json', 'X-HTTP-Method-Override': 'PUT'}, body: JSON.stringify({estimatedAtUtc: at.toISOString()})
         });
-        document.activeElement?.blur();
+        acceptanceDialog.close();
         saving = false;
-        closeOrderDetails();
         await load();
         message.textContent = 'Order #' + order.orderNumber + ' accepted. Sending two receipts to the printer…';
         void autoPrintReceipt(order.orderNumber).then(printed => {
@@ -321,8 +389,16 @@ async function acceptWebsiteOrder(order, estimate, existingEta = null) {
                 ? 'Order #' + order.orderNumber + ' accepted. Two receipts sent to the printer; check the receipts.'
                 : 'Order #' + order.orderNumber + ' accepted, but printing could not be confirmed. Check the printer before reprinting from Customer receipt.';
         });
-    } catch (error) { message.textContent = error.message + ' Check the order queue before trying again.'; }
-    finally { saving = false; }
+    } catch (error) {
+        acceptanceStatus.textContent = error.message + ' Check the order queue before trying again.';
+        const longerTime = acceptanceContent.querySelector('.eta-wheel');
+        if (longerTime) longerTime.value = '';
+    }
+    finally {
+        saving = false;
+        document.querySelector('#order-acceptance-close').disabled = false;
+        if (acceptanceDialog.open) acceptanceContent.querySelectorAll('.accept-time-choice, .eta-wheel, .decline-order').forEach(control => control.disabled = order.paymentStatus === 'RefundPending' && control.matches('.accept-time-choice, .eta-wheel'));
+    }
 }
 
 async function declineWebsiteOrder(order) {
@@ -334,8 +410,8 @@ async function declineWebsiteOrder(order) {
     saving = true;
     try {
         await request('/api/order-queue/' + order.orderNumber + '/decline', {method: 'PUT', timeoutMs: 30000});
-        saving = false; closeOrderDetails(); await load(); message.textContent = 'Order #' + order.orderNumber + ' declined.';
-    } catch (error) { saving = false; await load(); message.textContent = error.message; }
+        saving = false; closeOrderDetails(); if (acceptanceDialog.open) acceptanceDialog.close(); await load(); message.textContent = 'Order #' + order.orderNumber + ' declined.';
+    } catch (error) { saving = false; if (acceptanceDialog.open) acceptanceStatus.textContent = error.message; else message.textContent = error.message; }
     finally { saving = false; }
 }
 

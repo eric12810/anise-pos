@@ -2,17 +2,8 @@
   'use strict';
   const header = document.querySelector('.pos-header');
   if (!header) return;
-  const area = document.createElement('section');
-  area.className = 'pos-alerts';
-  area.innerHTML = '<div class="pos-alert-status" role="status" hidden><strong>New website order awaiting acceptance.</strong> <a href="/orders.html">Open order queue</a></div>';
-  area.hidden = true;
-  header.after(area);
-  const measure = () => document.documentElement.style.setProperty('--pos-alerts-height', area.offsetHeight + 'px');
-  if (window.ResizeObserver) new ResizeObserver(measure).observe(area);
-  else window.addEventListener('resize', measure);
-  measure();
-  const banner = area.querySelector('.pos-alert-status'), button = document.querySelector('.pos-push-toggle'), testButton = document.querySelector('.pos-push-test'), deviceStatus = document.querySelector('.pos-push-device-status'), status = document.querySelector('.pos-push-message');
-  let worker = null, audio = null, waiting = false;
+  const button = document.querySelector('.pos-push-toggle'), testButton = document.querySelector('.pos-push-test'), deviceStatus = document.querySelector('.pos-push-device-status'), status = document.querySelector('.pos-push-message');
+  let worker = null;
   function decodeKey(value) {
     const padded = (value + '='.repeat((4 - value.length % 4) % 4)).replace(/-/g, '+').replace(/_/g, '/');
     return Uint8Array.from(atob(padded), c => c.charCodeAt(0));
@@ -100,24 +91,4 @@
     finally { setTimeout(() => { if (button && button.dataset.enabled === 'true') testButton.disabled = false; }, 10000); }
   });
   if (button) updateSubscriptionButton();
-  if (location.pathname === '/orders.html') return;
-  const soundScript = document.createElement('script'); soundScript.src = '/order-sounds.js?v=3'; document.head.append(soundScript);
-  async function enableSound() {
-    try { const Audio = window.AudioContext || window.webkitAudioContext; if (!Audio) return; if (!audio || audio.state === 'closed') audio = new Audio(); if (audio.state !== 'running') await audio.resume(); } catch (_) {}
-  }
-  document.addEventListener('pointerdown', enableSound, {passive:true});
-  document.addEventListener('keydown', enableSound);
-  async function check() {
-    try {
-      const response = await fetch('/api/order-queue', {credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(12000)});
-      if (!response.ok) return;
-      const orders = await response.json();
-      const wasWaiting = waiting;
-      waiting = orders.some(order => order.status === 'Placed' && ['WebsiteCash','StripeCheckout'].includes(order.paymentProvider));
-      banner.hidden = !waiting; area.hidden = !waiting;
-      if (waiting && !wasWaiting && typeof playSelectedOrderSound === 'function') playSelectedOrderSound(audio, 'happy-bells');
-    } catch (_) { /* Keep the last known state until the next check. */ }
-  }
-  check(); setInterval(check, 15000);
-  setInterval(() => { if (waiting && typeof playSelectedOrderSound === 'function') playSelectedOrderSound(audio, 'happy-bells'); }, 3000);
 })();

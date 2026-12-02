@@ -114,8 +114,11 @@ public static class StaffPushEndpoints
     }
 }
 
-public sealed class StaffPushWorker(IServiceScopeFactory scopes, PushKeyStore keys, IDataProtectionProvider protection, ILogger<StaffPushWorker> logger) : BackgroundService
+public sealed class StaffPushWorker(IServiceScopeFactory scopes, PushKeyStore keys, IDataProtectionProvider protection, IConfiguration configuration, ILogger<StaffPushWorker> logger) : BackgroundService
 {
+    public static TimeSpan ReminderInterval(IConfiguration configuration) =>
+        TimeSpan.FromSeconds(Math.Clamp(configuration.GetValue<int?>("StaffPush:ReminderIntervalSeconds") ?? 30, 10, 3600));
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         while (!stoppingToken.IsCancellationRequested)
@@ -123,7 +126,7 @@ public sealed class StaffPushWorker(IServiceScopeFactory scopes, PushKeyStore ke
             try { await Process(stoppingToken); }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception ex) { logger.LogError("Staff push processing failed ({ErrorType})", ex.GetType().Name); }
-            await Task.Delay(TimeSpan.FromSeconds(10), stoppingToken);
+            await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
         }
     }
     private async Task Process(CancellationToken ct)
@@ -131,8 +134,12 @@ public sealed class StaffPushWorker(IServiceScopeFactory scopes, PushKeyStore ke
         await using var scope = scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<AniseDbContext>();
         var now = DateTimeOffset.UtcNow;
-        var stale = now.AddMinutes(-3);
-        await db.StaffPushDeliveries.Where(x => x.State == "Sending" && x.UpdatedAtUtc < stale).ExecuteUpdateAsync(x => x.SetProperty(y => y.State, "Pending"), ct);
+        var stale = now.AddSeconds(-45);
+        // Upgrade one-shot deliveries already stored by earlier releases.
+        await db.StaffPushDeliveries.Where(x => (x.State == "Sent" || x.State == "Failed") &&
+            db.Orders.Any(o => o.Id == x.OrderId && o.Status == OrderStatus.Placed))
+            .ExecuteUpdateAsync(x => x.SetProperty(y => y.State, "Pending").SetProperty(y => y.NextAttemptAtUtc, now), ct);
+        await db.StaffPushDeliveries.Where(x => x.State == "Sending" && x.UpdatedAtUtc < stale).ExecuteUpdateAsync(x => x.SetProperty(y => y.State, "Pending").SetProperty(y => y.NextAttemptAtUtc, now), ct);
         var subscriptions = await db.StaffPushSubscriptions.AsNoTracking().ToListAsync(ct);
         foreach (var sub in subscriptions)
         {
@@ -144,13 +151,13 @@ public sealed class StaffPushWorker(IServiceScopeFactory scopes, PushKeyStore ke
             foreach (var id in missing) db.StaffPushDeliveries.Add(new StaffPushDelivery { SubscriptionId = sub.Id, OrderId = id });
             try { await db.SaveChangesAsync(ct); } catch (DbUpdateException ex) { logger.LogWarning("Staff push delivery scheduling conflict ({ErrorType})", ex.GetType().Name); db.ChangeTracker.Clear(); }
         }
-        var deliveries = await db.StaffPushDeliveries.AsNoTracking().Where(x => x.State == "Pending" && (x.NextAttemptAtUtc == null || x.NextAttemptAtUtc <= now) && x.CreatedAtUtc >= now.AddDays(-1)).OrderBy(x => x.CreatedAtUtc).Take(30).ToListAsync(ct);
+        var deliveries = await db.StaffPushDeliveries.AsNoTracking().Where(x => x.State == "Pending" && (x.NextAttemptAtUtc == null || x.NextAttemptAtUtc <= now)).OrderBy(x => x.NextAttemptAtUtc).ThenBy(x => x.CreatedAtUtc).Take(100).ToListAsync(ct);
         using var handler = new HttpClientHandler { AllowAutoRedirect = false };
         using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(12) };
         using var client = new WebPushClient(http);
         foreach (var item in deliveries)
         {
-            var claimed = await db.StaffPushDeliveries.Where(x => x.Id == item.Id && x.State == "Pending").ExecuteUpdateAsync(x => x.SetProperty(y => y.State, "Sending").SetProperty(y => y.UpdatedAtUtc, DateTimeOffset.UtcNow), ct);
+            var claimed = await db.StaffPushDeliveries.Where(x => x.Id == item.Id && x.State == "Pending" && (x.NextAttemptAtUtc == null || x.NextAttemptAtUtc <= DateTimeOffset.UtcNow)).ExecuteUpdateAsync(x => x.SetProperty(y => y.State, "Sending").SetProperty(y => y.UpdatedAtUtc, DateTimeOffset.UtcNow), ct);
             if (claimed != 1) continue;
             var subscription = await db.StaffPushSubscriptions.AsNoTracking().SingleOrDefaultAsync(x => x.Id == item.SubscriptionId, ct);
             var stillAwaiting = await db.Orders.AnyAsync(x => x.Id == item.OrderId && x.Status == OrderStatus.Placed, ct);
@@ -160,10 +167,19 @@ public sealed class StaffPushWorker(IServiceScopeFactory scopes, PushKeyStore ke
             {
                 var data = JsonSerializer.Deserialize<StaffPushRegistration>(protection.CreateProtector("Anise.StaffPush.Subscription.v1").Unprotect(subscription.ProtectedSubscription)) ?? throw new InvalidOperationException();
                 if (!StaffPushEndpoints.ValidEndpoint(data.Endpoint)) throw new InvalidOperationException();
-                var options = new Dictionary<string, object> { ["vapidDetails"] = keys.Get(), ["TTL"] = 300 };
+                var interval = ReminderInterval(configuration);
+                var options = new Dictionary<string, object> { ["vapidDetails"] = keys.Get(), ["TTL"] = Math.Min(20, Math.Max(5, (int)interval.TotalSeconds - 5)) };
                 var payload = JsonSerializer.Serialize(new { title = "New website order", body = "A new order is awaiting acceptance. Tap to open the queue.", tag = "anise-order-" + item.OrderId.ToString("N") });
+                // Acceptance on another device may have happened while preparing the payload.
+                if (!await db.Orders.AnyAsync(x => x.Id == item.OrderId && x.Status == OrderStatus.Placed, ct))
+                {
+                    await db.StaffPushDeliveries.Where(x => x.Id == item.Id).ExecuteUpdateAsync(x => x.SetProperty(y => y.State, "Skipped"), ct);
+                    continue;
+                }
+                var sentAt = DateTimeOffset.UtcNow;
                 await client.SendNotificationAsync(new PushSubscription(data.Endpoint, data.Keys.P256dh, data.Keys.Auth), payload, options, ct);
-                await db.StaffPushDeliveries.Where(x => x.Id == item.Id).ExecuteUpdateAsync(x => x.SetProperty(y => y.State, "Sent").SetProperty(y => y.UpdatedAtUtc, DateTimeOffset.UtcNow), ct);
+                var next = sentAt.Add(interval);
+                await db.StaffPushDeliveries.Where(x => x.Id == item.Id && x.State == "Sending").ExecuteUpdateAsync(x => x.SetProperty(y => y.State, "Pending").SetProperty(y => y.Attempts, 0).SetProperty(y => y.NextAttemptAtUtc, next).SetProperty(y => y.UpdatedAtUtc, DateTimeOffset.UtcNow), ct);
             }
             catch (WebPushException ex) when (ex.StatusCode is HttpStatusCode.Gone or HttpStatusCode.NotFound)
             {
@@ -174,9 +190,9 @@ public sealed class StaffPushWorker(IServiceScopeFactory scopes, PushKeyStore ke
             catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
                 logger.LogWarning("Staff push delivery failed ({ErrorType})", ex.GetType().Name);
-                await db.StaffPushDeliveries.Where(x => x.Id == item.Id).ExecuteUpdateAsync(x => x.SetProperty(y => y.Attempts, y => y.Attempts + 1).SetProperty(y => y.State, item.Attempts >= 4 ? "Failed" : "Pending").SetProperty(y => y.NextAttemptAtUtc, DateTimeOffset.UtcNow.AddMinutes(1)).SetProperty(y => y.UpdatedAtUtc, DateTimeOffset.UtcNow), ct);
+                await db.StaffPushDeliveries.Where(x => x.Id == item.Id).ExecuteUpdateAsync(x => x.SetProperty(y => y.Attempts, y => y.Attempts + 1).SetProperty(y => y.State, "Pending").SetProperty(y => y.NextAttemptAtUtc, DateTimeOffset.UtcNow.Add(ReminderInterval(configuration))).SetProperty(y => y.UpdatedAtUtc, DateTimeOffset.UtcNow), ct);
             }
         }
-        await db.StaffPushDeliveries.Where(x => x.CreatedAtUtc < now.AddDays(-7)).ExecuteDeleteAsync(ct);
+        await db.StaffPushDeliveries.Where(x => x.CreatedAtUtc < now.AddDays(-7) && x.State != "Pending" && x.State != "Sending").ExecuteDeleteAsync(ct);
     }
 }
