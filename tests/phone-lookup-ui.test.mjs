@@ -7,6 +7,9 @@ import { fileURLToPath } from 'node:url';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const pos=fs.readFileSync(path.join(root,'src/AnisePOS.Api/wwwroot/pos.html'),'utf8');
+const navigation=fs.readFileSync(path.join(root,'src/AnisePOS.Api/wwwroot/pos-navigation.js'),'utf8');
+const normalizerSource=navigation.match(/  window\.aniseNormalizePosPhone = value => \{[\s\S]*?\n  \};/)?.[0];
+assert.ok(normalizerSource);
 const start=pos.indexOf("document.querySelector('#customer-phone').addEventListener('input'");
 const end=pos.indexOf('function setPostcodeSearchValue',start);
 assert.ok(start>0&&end>start);
@@ -21,10 +24,11 @@ function setup(){
   const scheduled=[],lookups=[];
   const context={phoneLookupTimer:null,phoneLookupVersion:0,selectedCustomerId:null,selectedAddressId:null,
     selectedCustomerName:'',applySavedAddress:()=>{},clearSavedSelection:()=>{},
+    window:{},
     document:{querySelector:key=>elements[key]},clearTimeout:()=>{},
     setTimeout:(callback,delay)=>{scheduled.push({callback,delay});return scheduled.length},
     lookupCustomer:phone=>lookups.push(phone)};
-  vm.createContext(context);vm.runInContext(source,context);
+  vm.createContext(context);vm.runInContext(normalizerSource,context);vm.runInContext(source,context);
   return {elements,scheduled,lookups};
 }
 
@@ -53,4 +57,15 @@ test('pasted +44 number becomes the equivalent complete UK number',()=>{
   assert.equal(elements['#customer-phone'].value,'07700900123');
   scheduled[0].callback();
   assert.deepEqual(lookups,['07700900123']);
+});
+
+test('pasted 0044 and formatted landline numbers use the same lookup format',()=>{
+  for(const [incoming,expected] of [['0044 7700-900123','07700900123'],['+44 (0)20 7912-3456','02079123456']]){
+    const {elements,scheduled,lookups}=setup();
+    elements['#customer-phone'].value=incoming;
+    elements['#customer-phone'].oninput({target:elements['#customer-phone']});
+    assert.equal(elements['#customer-phone'].value,expected);
+    scheduled[0].callback();
+    assert.deepEqual(lookups,[expected]);
+  }
 });
