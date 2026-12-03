@@ -44,20 +44,22 @@
     button.hidden = !call;
     staff.hidden = !!call;
     if (!call) return;
+    const phone = window.aniseNormalizePosPhone(call.callerNumber);
     button.replaceChildren();
     const icon = document.createElement('span'); icon.className = 'caller-nav-icon'; icon.textContent = '☎'; icon.setAttribute('aria-hidden', 'true');
     const details = document.createElement('span'); details.className = 'caller-nav-details';
     const number = document.createElement('strong'); number.textContent = call.callerNumber || 'Withheld number';
     const status = document.createElement('small');
-    status.textContent = call.callerNumber ? (call.existing ? 'Existing customer' : call.known ? 'New customer' : 'Checking customer…') : 'Number unavailable';
+    status.textContent = phone ? (call.existing ? 'Existing customer' : call.known ? 'New customer' : 'Checking customer…') : 'Number unavailable';
     details.append(number, status); button.append(icon, details);
-    button.disabled = !call.callerNumber || !/^[0-9]+$/.test(call.callerNumber);
+    button.disabled = !phone;
     button.setAttribute('aria-label', 'Incoming call from ' + (call.callerNumber || 'unavailable number') + ', ' + status.textContent);
   }
   async function enrich(call) {
-    if (!call.callerNumber || call.known) return;
+    const phone = window.aniseNormalizePosPhone(call.callerNumber);
+    if (!phone || call.known) return;
     try {
-      const response = await fetch('/api/caller/customer?phone=' + encodeURIComponent(call.callerNumber), {cache:'no-store'});
+      const response = await fetch('/api/caller/customer?phone=' + encodeURIComponent(phone), {cache:'no-store'});
       if (!response.ok) return;
       const result = await response.json();
       if (!calls.includes(call) || finished.has(call.callId)) return;
@@ -67,9 +69,10 @@
   }
   button.addEventListener('click', () => {
     const call = active();
-    if (!call || button.disabled) return;
+    const phone = window.aniseNormalizePosPhone(call?.callerNumber);
+    if (!phone) return;
     if (location.pathname === '/pos.html') {
-      window.dispatchEvent(new CustomEvent('anise-open-caller-order', {detail:{phone:call.callerNumber, eventId:call.eventId, name:call.name}}));
+      window.dispatchEvent(new CustomEvent('anise-open-caller-order', {detail:{phone, eventId:call.eventId, name:call.name}}));
     } else {
       location.href = '/pos.html?caller=' + encodeURIComponent(call.callId);
     }
@@ -128,8 +131,9 @@
   const requested = new URLSearchParams(location.search).get('caller');
   if (requested && location.pathname === '/pos.html') {
     const call = calls.find(item => item.callId === requested && !finished.has(item.callId) && !handled.has(item.callId));
-    if (call?.callerNumber) setTimeout(() => window.dispatchEvent(new CustomEvent('anise-open-caller-order',
-      {detail:{phone:call.callerNumber, eventId:call.eventId, name:call.name}})), 0);
+    const phone = window.aniseNormalizePosPhone(call?.callerNumber);
+    if (phone) setTimeout(() => window.dispatchEvent(new CustomEvent('anise-open-caller-order',
+      {detail:{phone, eventId:call.eventId, name:call.name}})), 0);
     history.replaceState(null, '', '/pos.html');
   }
   for (const call of calls) enrich(call);

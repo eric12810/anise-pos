@@ -1,4 +1,13 @@
 (() => {
+  // Use the same domestic number for Caller ID and manual POS phone entry.
+  window.aniseNormalizePosPhone = value => {
+    if (typeof value !== 'string') return null;
+    let phone = value.trim().replace(/[\s().-]/g, '');
+    if (phone.startsWith('0044')) phone = '+44' + phone.slice(4);
+    if (phone.startsWith('+44')) phone = '0' + phone.slice(3).replace(/^0/, '');
+    else if (/^44[123789]\d{9}$/.test(phone)) phone = '0' + phone.slice(2);
+    return /^0[123789]\d{9}$/.test(phone) ? phone : null;
+  };
   const nav = document.querySelector('.pos-navigation');
   if (!nav) return;
   const header = nav.closest('header');
@@ -25,7 +34,7 @@
       if (!staff) return;
       nav.querySelectorAll('[data-roles]').forEach(link => { link.hidden = !link.dataset.roles.split(',').includes(staff.role); });
       const alerts = document.createElement('script'); alerts.src = '/pos-alerts.js?v=4'; document.head.append(alerts);
-      const calls = document.createElement('script'); calls.src = '/caller-notifications.js?v=5'; document.head.append(calls);
+      const calls = document.createElement('script'); calls.src = '/caller-notifications.js?v=6'; document.head.append(calls);
     })
     .catch(() => {});
 })();
