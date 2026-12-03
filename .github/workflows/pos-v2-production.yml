@@ -26,21 +26,21 @@ jobs:
           run-id: '${{ inputs.staging_run_id }}'
           name: '${{ steps.resolve.outputs.artifact_name }}'
           path: artifacts/staging
-      - name: Verify exact Caller ID artifact for one-release override
-        run: python3 -m deployment.v2.cli preflight --environment production
+      - name: Load protected Winserve, SQL, runtime and backup evidence
+        run: python3 -c 'import os,pathlib; pathlib.Path("preflight.json").write_text(os.environ["V2_PRODUCTION_PREFLIGHT_EVIDENCE"])'
+        env:
+          V2_PRODUCTION_PREFLIGHT_EVIDENCE: '${{ secrets.V2_PRODUCTION_PREFLIGHT_EVIDENCE }}'
+      - name: Verify exact artifact and protected evidence
+        run: python3 -m deployment.v2.cli preflight --environment production --evidence preflight.json
         env: &production_identity
-          V2_CALLER_ID_PREFLIGHT_OVERRIDE: CALLER ID PRODUCTION RELEASE
-          STAGING_RUN_ID: '${{ inputs.staging_run_id }}'
           V2_PRODUCTION_FTPS_HOST: '${{ secrets.LIVE_FTPS_HOST }}'
           V2_PRODUCTION_FTPS_USER: liveposftp
           V2_PRODUCTION_FTPS_ROOT: /wwwroot
           V2_PRODUCTION_SITE_URL: https://pos.loveanise.co.uk
           V2_PRODUCTION_DATABASE: anisedatabase
       - name: Verify current managed files and retain pre-release archive
-        run: python3 -m deployment.v2.cli backup --environment production --archive production-before.zip
+        run: python3 -m deployment.v2.cli backup --environment production --evidence preflight.json --archive production-before.zip
         env: &production_env
-          V2_CALLER_ID_PREFLIGHT_OVERRIDE: CALLER ID PRODUCTION RELEASE
-          STAGING_RUN_ID: '${{ inputs.staging_run_id }}'
           V2_ACTIVATED: '${{ vars.V2_ACTIVATED }}'
           V2_PRODUCTION_FTPS_HOST: '${{ secrets.LIVE_FTPS_HOST }}'
           V2_PRODUCTION_FTPS_USER: liveposftp
@@ -55,5 +55,5 @@ jobs:
           if-no-files-found: error
           retention-days: 90
       - name: Install exact staging artifact and verify health
-        run: python3 -m deployment.v2.cli deploy --environment production --release '${{ steps.resolve.outputs.release }}'
+        run: python3 -m deployment.v2.cli deploy --environment production --evidence preflight.json --release '${{ steps.resolve.outputs.release }}'
         env: *production_env
