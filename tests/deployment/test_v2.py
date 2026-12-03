@@ -82,24 +82,6 @@ class CliSeedGuards(unittest.TestCase):
             ftps.assert_not_called()
 
 
-class CallerIdOneReleaseOverride(unittest.TestCase):
-    def test_override_requires_exact_run_artifact_and_command(self):
-        settings = {
-            "V2_CALLER_ID_PREFLIGHT_OVERRIDE": "CALLER ID PRODUCTION RELEASE",
-            "STAGING_RUN_ID": cli.CALLER_ID_STAGING_RUN,
-        }
-        with mock.patch.dict(os.environ, settings):
-            for command in ("preflight", "backup", "deploy"):
-                self.assertTrue(cli.caller_id_preflight_override(PROD, cli.CALLER_ID_ARTIFACT_SHA256, command))
-            self.assertFalse(cli.caller_id_preflight_override(PROD, "0" * 64, "deploy"))
-            self.assertFalse(cli.caller_id_preflight_override(TARGET, cli.CALLER_ID_ARTIFACT_SHA256, "deploy"))
-            self.assertFalse(cli.caller_id_preflight_override(PROD, cli.CALLER_ID_ARTIFACT_SHA256, "seed"))
-        with mock.patch.dict(os.environ, {**settings, "STAGING_RUN_ID": "47131159227"}):
-            self.assertFalse(cli.caller_id_preflight_override(PROD, cli.CALLER_ID_ARTIFACT_SHA256, "deploy"))
-        with mock.patch.dict(os.environ, {**settings, "V2_CALLER_ID_PREFLIGHT_OVERRIDE": ""}):
-            self.assertFalse(cli.caller_id_preflight_override(PROD, cli.CALLER_ID_ARTIFACT_SHA256, "deploy"))
-
-
 class FakeFTP:
     def __init__(self, target=TARGET):
         self.target = target

@@ -9,17 +9,6 @@ from .model import Target, package
 from .preflight import validate_evidence
 from .transport import CurlFTPS
 
-CALLER_ID_STAGING_RUN = "47131159226"
-CALLER_ID_ARTIFACT_SHA256 = "2a4bf21a7eb994c6b2707fb50e27200ba0dfb749ef5f99115c3e12d140a87742"
-
-
-def caller_id_preflight_override(target, artifact, command):
-    """One-release operator override for the tested Caller ID package only."""
-    return (target.name == "production" and command in {"preflight", "backup", "deploy"}
-            and os.environ.get("V2_CALLER_ID_PREFLIGHT_OVERRIDE") == "CALLER ID PRODUCTION RELEASE"
-            and os.environ.get("STAGING_RUN_ID") == CALLER_ID_STAGING_RUN
-            and artifact == CALLER_ID_ARTIFACT_SHA256)
-
 
 def target_from_env(name):
     prefix = "V2_" + name.upper() + "_"
@@ -60,15 +49,11 @@ def main(argv=None):
         print("Validated package:", len(files), "files; manifest SHA-256", digest)
         return
     if args.environment == "production":
-        if caller_id_preflight_override(target, digest, args.command):
-            print("One-release Caller ID preflight override: exact staging run and artifact verified")
-        else:
-            if not args.evidence:
-                raise ValueError("Protected production evidence is required")
-            validate_evidence(Path(args.evidence).read_text(), target, digest)
+        if not args.evidence:
+            raise ValueError("Protected production evidence is required")
+        validate_evidence(Path(args.evidence).read_text(), target, digest)
     if args.command == "preflight":
-        if not caller_id_preflight_override(target, digest, args.command):
-            print("Protected preflight evidence validated for exact artifact")
+        print("Protected preflight evidence validated for exact artifact")
         return
     staging_seed = args.command == "seed" and args.environment == "staging"
     if not staging_seed and os.environ.get("V2_ACTIVATED") != "yes":
