@@ -119,9 +119,50 @@ test('POS settings links follow the requested order', () => {
   const group = html.match(/<div class="settings-nav-group"><span>POS settings<\/span>(.*?)<\/div>/)?.[1];
   assert.ok(group);
   assert.deepEqual([...group.matchAll(/<a [^>]*>([^<]+)<\/a>/g)].map(([, label]) => label),
-    ['Menu manager', 'Customer', 'Staff', 'Receipt printer', 'Notifications']);
+    ['Menu manager', 'Customer', 'Postcode Streets', 'Staff', 'Receipt printer', 'Notifications']);
   assert.match(group, /href="\/customers\.html">Customer<\/a>/);
+  assert.match(group, /href="\/postcode-streets\.html" data-roles="Owner,Manager" hidden>Postcode Streets<\/a>/);
+  assert.match(read('customers.html'), /href="\/postcode-streets\.html" data-roles="Owner,Manager" hidden>Manage postcode streets<\/a>/);
   assert.match(read('pos-navigation.js'), /'\/customers\.html'\]/);
+});
+
+test('postcode management links outside the header respect staff roles', async () => {
+  for (const role of ['Owner', 'Manager', 'Cashier', null]) {
+    for (const page of ['customers.html', 'website-settings.html']) {
+      const html = read(page);
+      assert.match(html, /href="\/postcode-streets\.html" data-roles="Owner,Manager" hidden>/);
+      const headerLinks = [
+        {hidden: true, inNav: true, href: '/website-settings.html#reports', dataset: {roles: 'Owner,Manager'}},
+        {hidden: true, inNav: true, href: '/website-settings.html', dataset: {roles: 'Owner,Manager,Cashier'}},
+      ];
+      const postcodeLink = {hidden: true, inNav: false, href: '/postcode-streets.html', dataset: {roles: 'Owner,Manager'}};
+      const unrelatedLink = {hidden: true, inNav: false, href: '#printer', dataset: {roles: 'Owner,Manager'}};
+      const nav = {closest: () => ({offsetHeight: 68}), querySelectorAll: () => []};
+      const document = {
+        querySelector: () => nav,
+        querySelectorAll: selector => [...headerLinks, postcodeLink, unrelatedLink].filter(link =>
+          selector.split(',').some(part => {
+            const href = part.match(/href="([^"]+)"/)?.[1];
+            return (!part.includes('.pos-navigation') || link.inNav)
+              && (!href || href === link.href)
+              && (!part.includes('[data-roles]') || !!link.dataset.roles);
+          })),
+        documentElement: {style: {setProperty() {}}},
+        head: {append() {}},
+        createElement: () => ({}),
+      };
+      vm.runInNewContext(read('pos-navigation.js'), {
+        window: {addEventListener() {}}, document,
+        location: {pathname: `/${page}`, hash: ''},
+        fetch: async () => role ? {ok: true, json: async () => ({role})} : {ok: false},
+      });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(postcodeLink.hidden, role !== 'Owner' && role !== 'Manager', `${page}: ${role}`);
+      assert.equal(headerLinks[0].hidden, role !== 'Owner' && role !== 'Manager');
+      assert.equal(headerLinks[1].hidden, role === null);
+      assert.equal(unrelatedLink.hidden, true, 'other settings links are not changed by the shared script');
+    }
+  }
 });
 
 test('main navigation highlights Reports separately and treats Customer as Settings', async () => {
@@ -136,7 +177,7 @@ test('main navigation highlights Reports separately and treats Customer as Setti
     const events = new Map();
     const location = {pathname, hash};
     const window = {addEventListener: (name, listener) => events.set(name, listener)};
-    const document = {querySelector: () => nav, documentElement: {style: {setProperty() {}}}, head: {append() {}}, createElement: () => ({})};
+    const document = {querySelector: () => nav, querySelectorAll: () => links.slice(3), documentElement: {style: {setProperty() {}}}, head: {append() {}}, createElement: () => ({})};
     vm.runInNewContext(code, {window, document, location, fetch: async () => ({ok: true, json: async () => ({role: 'Cashier'})})});
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(links.find(link => link.href === active).attrs.get('aria-current'), 'page');
