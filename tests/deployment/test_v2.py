@@ -247,7 +247,7 @@ class V2Tests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in sleep.call_args_list], [5, 10, 20, 30])
         self.assertEqual(ftp.files["retry.txt"], b"verified")
 
-    def test_verified_upload_exhausts_staging_attempts_without_weakening_checks(self):
+    def test_verified_upload_exhausts_attempts_without_weakening_checks(self):
         ftp = FakeFTP()
         with mock.patch.object(ftp, "put", side_effect=RuntimeError("FTPS operation failed (curl exit 25)")) as put, \
              mock.patch.object(engine.time, "sleep") as sleep:
@@ -261,8 +261,24 @@ class V2Tests(unittest.TestCase):
              mock.patch.object(engine.time, "sleep") as sleep:
             with self.assertRaisesRegex(RuntimeError, "curl exit 25"):
                 engine.verified_put(ftp, "retry.txt", b"verified")
-        put.assert_called_once()
-        sleep.assert_not_called()
+        self.assertEqual(put.call_count, 5)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [5, 10, 20, 30])
+
+    def test_production_upload_recovers_from_one_ftps_failure(self):
+        ftp = FakeFTP(PROD)
+        real_put = ftp.put
+        attempts = 0
+        def flaky_put(name, content):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("FTPS operation failed (curl exit 25)")
+            real_put(name, content)
+        with mock.patch.object(ftp, "put", side_effect=flaky_put), mock.patch.object(engine.time, "sleep") as sleep:
+            engine.verified_put(ftp, "retry.txt", b"verified")
+        self.assertEqual(attempts, 2)
+        sleep.assert_called_once_with(5)
+        self.assertEqual(ftp.files["retry.txt"], b"verified")
 
     def test_verified_upload_keeps_retry_eligibility_and_hash_verification(self):
         ftp = FakeFTP()
