@@ -16,12 +16,26 @@ public static class AddressProvenance
 
     public static string ForPos(string? value) => value is TelephoneManual or LocalSuggestion or GooglePlaces or SavedAddress
         ? value : Unknown;
+    public static string ForStored(string? value) => value is TelephoneManual or WebsiteManual or LocalSuggestion or GooglePlaces
+        ? value : Unknown;
+    public static string ForPosOrder(string? submitted, string? stored, bool existingAddress)
+        => existingAddress ? ForStored(stored) : ForPos(submitted);
     public static bool CanLearn(string? value) => value is TelephoneManual or WebsiteManual;
+    public static string ForCustomerEdit(string? stored, bool addressChanged, bool independentlyEntered)
+    {
+        var previous = ForStored(stored);
+        if (!addressChanged) return previous;
+        if (independentlyEntered) return TelephoneManual;
+        // The old manual marker cannot describe newly changed street/postcode details.
+        return previous is GooglePlaces or LocalSuggestion ? previous : Unknown;
+    }
 }
+
+public enum DirectoryLearningResult { Rejected, Inserted, Existing, Suppressed, Failed }
 
 public static class PostcodeDirectory
 {
-    private static readonly Regex StreetCharacters = new(@"^[\p{L}][\p{L}\p{M}\p{N} .'-]*$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex StreetCharacters = new(@"^[\p{L}\p{N}][\p{L}\p{M}\p{N} .'&/-]*$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     public static string? FormatPostcode(string? value)
     {
@@ -34,47 +48,151 @@ public static class PostcodeDirectory
     public static (string Display, string Key)? NormalizeStreet(string? value)
     {
         if (value is null || value.Length > 150 || value.Any(char.IsControl)) return null;
-        var display = string.Join(" ", value.Normalize(NormalizationForm.FormKC).Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries));
+        var display = Regex.Replace(value.Normalize(NormalizationForm.FormKC).Replace('’', '\'').Replace('–', '-').Replace('‑', '-').Trim(), @"\s+", " ");
         if (display.Length is < 3 or > 120 || !StreetCharacters.IsMatch(display) ||
-            Regex.IsMatch(display, @"^(flat|apartment|unit|floor|room|suite)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant) ||
-            char.IsDigit(display[0])) return null;
+            Regex.IsMatch(display, @"^(flat|apartment|apt|unit|floor|room|suite|studio)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant) ||
+            (char.IsDigit(display[0]) && !Regex.IsMatch(display, @"^\d+(st|nd|rd|th)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))) return null;
         return (display, display.ToUpperInvariant());
     }
 
     public static bool TryCandidate(string? address, out (string Postcode, string Street, string Key) candidate)
+        => TryCandidate(address, out candidate, out _);
+
+    public static bool TryCandidate(string? address, out (string Postcode, string Street, string Key) candidate,
+        out StreetCandidateRejection rejection)
     {
         candidate = default;
-        if (!CustomerManagement.TryParseAddress(address, out var parsed))
+        rejection = StreetCandidateRejection.MissingStreetInformation;
+        string? postcodeText;
+        string? line1;
+        string? line2;
+        if (address?.Contains('\n') == true)
         {
-            // Website cash orders retain a comma-separated address snapshot. Only the
-            // unambiguous three-part form is eligible on an idempotent retry.
-            var parts = address?.Split(',', StringSplitOptions.TrimEntries);
-            if (parts is not { Length: 3 } || parts.Any(string.IsNullOrWhiteSpace)) return false;
-            parsed = (parts[2], parts[0], parts[1]);
+            var lines = address.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            if (lines.Length is < 2 or > 3) { rejection = StreetCandidateRejection.AmbiguousAddress; return false; }
+            postcodeText = lines[0];
+            line1 = lines[1];
+            line2 = lines.Length == 3 ? lines[2] : null;
         }
-        if (string.IsNullOrWhiteSpace(parsed.Line1)) return false;
-        var postcode = FormatPostcode(parsed.Postcode);
-        var street = NormalizeStreet(parsed.Line2);
-        if (postcode is null || street is null) return false;
-        candidate = (postcode, street.Value.Display, street.Value.Key);
+        else
+        {
+            // Website cash order retries retain a comma-separated address snapshot.
+            var parts = address?.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            if (parts is not { Length: >= 2 and <= 4 })
+            {
+                rejection = string.IsNullOrWhiteSpace(address) ? StreetCandidateRejection.MissingStreetInformation : StreetCandidateRejection.AmbiguousAddress;
+                return false;
+            }
+            postcodeText = parts[^1];
+            line1 = parts.Length == 2 ? parts[0] : string.Join(", ", parts[..^2]);
+            line2 = parts.Length == 2 ? null : parts[^2];
+        }
+        var postcode = FormatPostcode(postcodeText);
+        if (postcode is null) { rejection = StreetCandidateRejection.InvalidPostcode; return false; }
+        if (line1 is null || line1.Length > 150 || line1.Any(char.IsControl) ||
+            line2 is { Length: > 150 } || line2?.Any(char.IsControl) == true)
+        {
+            rejection = StreetCandidateRejection.InvalidStreetFormat;
+            return false;
+        }
+        if (!StreetNameExtractor.TryExtract(line1, line2, out var street, out rejection)) return false;
+        candidate = (postcode, street.Display, street.Key);
         return true;
     }
 
-    // Called only after the order transaction commits. A directory error cannot undo an order.
-    public static async Task LearnAfterOrderAsync(IServiceScopeFactory scopes, string? address, string? provenance,
+    // Both callers invoke this only after their address or order transaction commits.
+    public static Task<DirectoryLearningResult> LearnAfterOrderAsync(IServiceScopeFactory scopes, string? address, string? provenance,
+        IConfiguration config, ILogger logger, CancellationToken ct = default)
+        => LearnAfterCommitAsync(scopes, address, provenance, config, logger, "Order", ct);
+
+    public static Task<DirectoryLearningResult> LearnAfterSaveAsync(IServiceScopeFactory scopes, string? address, string? provenance,
+        IConfiguration config, ILogger logger, CancellationToken ct = default)
+        => LearnAfterCommitAsync(scopes, address, provenance, config, logger, "SaveAddress", ct);
+
+    // Captured before Google is opened. The final saved address must agree on both
+    // postcode and street; Google fields are only compared, never used as learning input.
+    public static string? IndependentBeforeGoogleCandidate(string? finalAddress, string? independentAddress, string? provenance)
+    {
+        if (provenance != AddressProvenance.GooglePlaces ||
+            !TryCandidate(independentAddress, out var supplied) ||
+            !TryCandidate(finalAddress, out var final) ||
+            AddressKeys.Postcode(supplied.Postcode) != AddressKeys.Postcode(final.Postcode) ||
+            supplied.Key != final.Key) return null;
+        return independentAddress;
+    }
+
+    public static bool WasManuallyCorrected(string postcode, string streetKey,
+        IEnumerable<(string? Previous, string? Current)> edits)
+    {
+        var postcodeKey = AddressKeys.Postcode(postcode);
+        foreach (var (previous, current) in edits)
+        {
+            var before = previous?.Split(" | ");
+            var after = current?.Split(" | ");
+            if (before is not { Length: >= 2 } || after is not { Length: >= 2 }) continue;
+            var oldPostcode = FormatPostcode(before[0]);
+            var oldStreet = NormalizeStreet(before[1]);
+            var newStreet = NormalizeStreet(after[1]);
+            if (oldPostcode is not null && AddressKeys.Postcode(oldPostcode) == postcodeKey &&
+                oldStreet?.Key == streetKey && newStreet is not null && oldStreet.Value.Key != newStreet.Value.Key)
+                return true;
+        }
+        return false;
+    }
+
+    public static async Task<DirectoryLearningResult> LearnIndependentBeforeGoogleAsync(IServiceScopeFactory scopes,
+        string? finalAddress, string? independentAddress, string? provenance,
         IConfiguration config, ILogger logger, CancellationToken ct = default)
     {
-        if (!config.GetValue("PostcodeDirectory:Enabled", true) || !AddressProvenance.CanLearn(provenance) ||
-            !TryCandidate(address, out var candidate)) return;
         try
         {
+            var source = IndependentBeforeGoogleCandidate(finalAddress, independentAddress, provenance);
+            return source is null ? DirectoryLearningResult.Rejected
+                : await LearnAfterCommitAsync(scopes, source, AddressProvenance.TelephoneManual, config, logger,
+                    "IndependentBeforeGoogle", ct);
+        }
+        catch (Exception error)
+        {
+            logger.LogWarning("Independent postcode candidate skipped after successful commit: {ErrorType}", error.GetType().Name);
+            return DirectoryLearningResult.Failed;
+        }
+    }
+
+    private static async Task<DirectoryLearningResult> LearnAfterCommitAsync(IServiceScopeFactory scopes, string? address, string? provenance,
+        IConfiguration config, ILogger logger, string origin, CancellationToken ct)
+    {
+        try
+        {
+            if (!config.GetValue("PostcodeDirectory:Enabled", true)) return DirectoryLearningResult.Rejected;
+            if (!AddressProvenance.CanLearn(provenance))
+            {
+                logger.LogInformation("Postcode directory learning skipped: {Reason} {Origin}", StreetCandidateRejection.IneligibleAddressProvenance, origin);
+                return DirectoryLearningResult.Rejected;
+            }
+            if (!TryCandidate(address, out var candidate, out var rejection))
+            {
+                logger.LogInformation("Postcode directory learning skipped: {Reason} {Origin}", rejection, origin);
+                return DirectoryLearningResult.Rejected;
+            }
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(2));
             await using var scope = scopes.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<AniseDbContext>();
             db.Database.SetCommandTimeout(2);
             var key = AddressKeys.Postcode(candidate.Postcode);
+            var prefix = candidate.Postcode + " | ";
+            var corrections = await db.PostcodeStreetAudits.AsNoTracking()
+                .Where(x => x.Action == "Edit" && x.PreviousValue != null && x.PreviousValue.StartsWith(prefix))
+                .Select(x => new { x.PreviousValue, x.NewValue }).ToListAsync(timeout.Token);
+            if (WasManuallyCorrected(candidate.Postcode, candidate.Key,
+                corrections.Select(x => (x.PreviousValue, x.NewValue))))
+            {
+                logger.LogInformation("Postcode directory learning skipped: {Reason} {Origin}",
+                    StreetCandidateRejection.ManagementCorrection, origin);
+                return DirectoryLearningResult.Rejected;
+            }
             var now = DateTimeOffset.UtcNow;
+            var newId = Guid.NewGuid();
             // Key-range lock and unique index serialize concurrent first observations.
             // ConfirmationCount remains 1: repeat orders do not prove independent people.
             await db.Database.ExecuteSqlInterpolatedAsync($"""
@@ -86,17 +204,23 @@ public static class PostcodeDirectory
                         (Id, Postcode, NormalizedPostcode, StreetName, NormalizedStreetName,
                          DataSource, ConfirmationCount, FirstConfirmedAtUtc, LastConfirmedAtUtc,
                          IsSuppressed, CreatedAtUtc)
-                    VALUES ({Guid.NewGuid()}, {candidate.Postcode}, {key}, {candidate.Street}, {candidate.Key},
+                    VALUES ({newId}, {candidate.Postcode}, {key}, {candidate.Street}, {candidate.Key},
                             {provenance}, 1, {now}, {now}, 0, {now});
-                ELSE
-                    UPDATE dbo.PostcodeStreets SET LastConfirmedAtUtc = {now}, UpdatedAtUtc = {now}
-                    WHERE NormalizedPostcode = {key} AND NormalizedStreetName = {candidate.Key} AND IsSuppressed = 0;
                 COMMIT TRANSACTION;
                 """, timeout.Token);
+            var row = await db.PostcodeStreets.AsNoTracking()
+                .Where(x => x.NormalizedPostcode == key && x.NormalizedStreetName == candidate.Key)
+                .Select(x => new { x.Id, x.IsSuppressed }).SingleAsync(timeout.Token);
+            var outcome = row.Id == newId ? DirectoryLearningResult.Inserted
+                : row.IsSuppressed ? DirectoryLearningResult.Suppressed : DirectoryLearningResult.Existing;
+            logger.LogInformation("Postcode directory learning {Outcome} {Origin}", outcome, origin);
+            return outcome;
         }
         catch (Exception error)
         {
-            logger.LogWarning("Postcode directory learning skipped after a successful order: {ErrorType}", error.GetType().Name);
+            logger.LogWarning("Postcode directory learning skipped after a successful commit: {Reason} {Origin} {ErrorType}",
+                StreetCandidateRejection.DatabaseLearningFailure, origin, error.GetType().Name);
+            return DirectoryLearningResult.Failed;
         }
     }
 }

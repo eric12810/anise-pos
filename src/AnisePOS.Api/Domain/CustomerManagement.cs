@@ -12,7 +12,7 @@ public sealed class CustomerManagement(AniseDbContext db)
 {
     public async Task<CustomerAssociation> AssociateAsync(string? phone, string? name, string? deliveryAddress,
         bool isDelivery, bool isOrder, Guid? selectedCustomerId = null, CancellationToken ct = default,
-        bool websiteGuest = false, string? email = null)
+        bool websiteGuest = false, string? email = null, string? addressProvenance = null)
     {
         var normalized = TelephoneNumbers.Normalize(phone);
         if (normalized is null) return new(CustomerMatch.InvalidPhone, null, null);
@@ -79,7 +79,7 @@ public sealed class CustomerManagement(AniseDbContext db)
             if (address is null)
             {
                 address = new CustomerAddress { Customer = customer, Line1 = parsed.Line1, Line2 = parsed.Line2,
-                    Postcode = parsed.Postcode, Label = "Address" };
+                    Postcode = parsed.Postcode, Label = "Address", AddressProvenance = AddressProvenance.ForStored(addressProvenance) };
                 db.CustomerAddresses.Add(address);
             }
             if (isOrder) address.LastUsedAtUtc = now;

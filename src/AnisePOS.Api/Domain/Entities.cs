@@ -93,6 +93,7 @@ public sealed class CustomerAddress : Entity
     public string? Line2 { get; set; }
     public string City { get; set; } = string.Empty;
     public string? Postcode { get; set; }
+    public string? AddressProvenance { get; set; }
     public bool IsDefault { get; set; }
     public string? DeliveryInstructions { get; set; }
     public DateTimeOffset? LastUsedAtUtc { get; set; }

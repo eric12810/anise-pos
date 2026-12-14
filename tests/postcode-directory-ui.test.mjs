@@ -35,13 +35,16 @@ test('saved address fills directly and editing it never claims independent prove
   const saved={addressId:'saved',postcode:'NW1 8ET',line1:'Flat 3',line2:'High Street',deliveryInstructions:'Use side door'};
   context.savedAddresses=[saved];context.applySavedAddress(saved);
   assert.equal(context.selectedAddressId,'saved');
-  assert.equal(context.addressProvenance,'SavedAddress');
+  assert.equal(context.addressProvenance,'Unknown');
   assert.equal(elements['delivery-instructions'].value,'Use side door');
   assert.equal(counts.fetch,0);
   elements['delivery-address-2'].value='Other Street';
   context.addressFieldsChanged();
   assert.equal(context.selectedAddressId,null);
-  assert.equal(context.addressProvenance,'SavedAddress');
+  assert.equal(context.addressProvenance,'Unknown');
+  elements['delivery-address-2'].value='Another Street';
+  context.addressFieldsChanged();
+  assert.equal(context.addressProvenance,'Unknown');
   assert.equal(elements['delivery-instructions'].value,'');
   assert.ok(counts.fee>0&&counts.route>0);
 });

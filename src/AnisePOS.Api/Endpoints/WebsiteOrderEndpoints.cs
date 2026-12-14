@@ -404,7 +404,8 @@ public static class WebsiteOrderEndpoints
             await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
             var association = await new CustomerManagement(db).AssociateAsync(request.Phone, request.Name,
                 request.OrderType == OrderType.Delivery ? string.Join('\n', new[] { request.Postcode?.Trim(), request.AddressLine1?.Trim(), request.AddressLine2?.Trim() }.Where(x => !string.IsNullOrWhiteSpace(x))) : null,
-                request.OrderType == OrderType.Delivery, true, ct: ct, websiteGuest: true, email: request.Email);
+                request.OrderType == OrderType.Delivery, true, ct: ct, websiteGuest: true, email: request.Email,
+                addressProvenance: request.OrderType == OrderType.Delivery ? AddressProvenance.WebsiteManual : null);
             order.Customer = association.Customer;
             order.CustomerAddress = association.Address;
             try
