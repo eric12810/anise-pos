@@ -116,6 +116,43 @@ def remote_hash_or_none(ftp, target, name):
     return sha256(ftp.get(parts[-1])).hexdigest()
 
 
+def verify_new_paths(ftp, target, current_files, target_files):
+    """Check only new managed paths, using one fresh listing per existing parent."""
+    from .model import distinct_paths, windows_ambiguous
+    distinct_paths(list(current_files) + list(target_files))
+    added = sorted(set(target_files) - set(current_files))
+    listings = {}
+    for name in added:
+        parts = PurePosixPath(name).parts
+        parent = PurePosixPath(target.root)
+        for index, part in enumerate(parts):
+            directory = str(parent)
+            if directory not in listings:
+                ftp.cwd(directory)
+                entries = ftp.list()  # Any transport/listing failure aborts preflight.
+                if (len(entries) != len(set(entries)) or
+                        any(windows_ambiguous(entry) for entry in entries)):
+                    raise RuntimeError("Ambiguous remote directory listing: " + directory)
+                listings[directory] = entries
+            matches = [entry for entry in listings[directory] if entry.casefold() == part.casefold()]
+            if len(matches) > 1 or (matches and matches[0] != part):
+                raise RuntimeError("Case-insensitive remote path collision: " + name)
+            if index == len(parts) - 1:
+                if matches:
+                    raise RuntimeError("New managed path is already occupied: " + name)
+            elif matches:
+                parent = parent / part
+                try:
+                    ftp.cwd(str(parent))
+                except Exception as error:
+                    raise RuntimeError("Remote file conflicts with managed directory: " + name) from error
+                continue
+            else:
+                break  # An absent parent means every descendant is absent.
+    ftp.cwd(target.root)
+    return set(added)
+
+
 def verify_inventory(ftp, target, files, absent=()):
     for name, digest in sorted(files.items()):
         if remote_hash_or_none(ftp, target, name) != digest:
@@ -137,11 +174,15 @@ def retire_files(ftp, target, removed):
     ftp.cwd(target.root)
 
 
-def install_files(ftp, target, root, files, verified_existing=None, known_dirs=None, progress=None):
+def install_files(ftp, target, root, files, verified_existing=None, known_dirs=None, progress=None,
+                  newly_managed=()):
+    newly_managed = set(newly_managed)
     for name, digest in sorted(files.items()):
         # The caller has already downloaded and hashed every managed live file.
         if verified_existing is not None and verified_existing.get(name) == digest:
             continue
+        if name in newly_managed:
+            verify_new_paths(ftp, target, {}, {name: digest})
         parent = PurePosixPath(name).parent
         if known_dirs is not None and str(parent) in known_dirs:
             ftp.cwd(str(PurePosixPath(target.root) / parent))
@@ -288,6 +329,7 @@ def deploy(ftp, target, root, release, *, health_check=health, sleeper=time.slee
             if remote_hash_or_none(ftp, target, name) != digest:
                 raise RuntimeError("Managed file changed before retirement: " + name)
     changed = {name: digest for name, digest in files.items() if current["files"].get(name) != digest}
+    newly_managed = verify_new_paths(ftp, target, current["files"], files)
     print(f"PRODUCTION: {len(files)} managed, {len(changed)} changed, {len(files)-len(changed)} unchanged", flush=True)
     ftp.cwd(target.root)
     for name, digest in current["files"].items():
@@ -302,7 +344,7 @@ def deploy(ftp, target, root, release, *, health_check=health, sleeper=time.slee
     verified_put(ftp, OFFLINE, marker)
     try:
         sleeper(15)
-        install_files(ftp, target, root, changed,
+        install_files(ftp, target, root, changed, newly_managed=newly_managed,
                       progress=lambda name: print("PRODUCTION installing:", name, flush=True))
         if removed:
             retire_files(ftp, target, removed)
@@ -336,12 +378,16 @@ def deploy(ftp, target, root, release, *, health_check=health, sleeper=time.slee
 
 def staging_deploy(ftp, target, root, release, *, health_check=staging_health,
                    maintenance_check=verify_maintenance, sleeper=time.sleep,
-                   retirement_approval=None, recovery_artifact=None, evidence_sink=None):
+                   retirement_approval=None, recovery_artifact=None, evidence_sink=None,
+                   expected_source_release=None, expected_source_artifact=None):
     """Fast staging install using the healthy manifest as the unchanged-file baseline."""
     if target.name != "staging":
         raise ValueError("Fast deployment is staging-only")
     files, artifact = package(root)
     current = inspect(ftp, target)
+    if ((expected_source_release and current["release"] != expected_source_release)
+            or (expected_source_artifact and current["artifact"] != expected_source_artifact)):
+        raise RuntimeError("Hosted healthy source differs from approved source identity")
     if current["release"] == release and current["artifact"] == artifact and current["files"] == files:
         health_check(target.url)
         return "already healthy"
@@ -354,6 +400,7 @@ def staging_deploy(ftp, target, root, release, *, health_check=staging_health,
             if remote_hash_or_none(ftp, target, name) != digest:
                 raise RuntimeError("Managed file changed before retirement: " + name)
     changed = {name: digest for name, digest in files.items() if current["files"].get(name) != digest}
+    newly_managed = verify_new_paths(ftp, target, current["files"], files)
     print(f"STAGING: {len(files)} managed, {len(changed)} changed, {len(files)-len(changed)} unchanged", flush=True)
     plan = plan_bytes(target, current, release, artifact, files, removed, approval_digest)
     if removed and evidence_sink is not None:
@@ -366,7 +413,7 @@ def staging_deploy(ftp, target, root, release, *, health_check=staging_health,
         maintenance_check(target.url, marker)
         sleeper(30)
         known_dirs = {str(PurePosixPath(name).parent) for name in current["files"]}
-        install_files(ftp, target, root, changed, known_dirs=known_dirs,
+        install_files(ftp, target, root, changed, known_dirs=known_dirs, newly_managed=newly_managed,
                       progress=lambda name: print("STAGING installing:", name, flush=True))
         if removed:
             retire_files(ftp, target, removed)
@@ -463,9 +510,13 @@ def staging_recover(ftp, target, root, expected_failed_release, *, health_check=
         maintenance_check(target.url, marker)
     sleeper(15)
     install_files(ftp, target, root, files, verified_existing={name: digest for name, digest in files.items()
-                                                              if remote_hash_or_none(ftp, target, name) == digest})
+                                                              if remote_hash_or_none(ftp, target, name) == digest},
+                  newly_managed=set(files) - set(target_files))
     for name in added:
-        if remote_hash_or_none(ftp, target, name) is not None:
+        actual = remote_hash_or_none(ftp, target, name)
+        if actual is not None and actual != target_files[name]:
+            raise RuntimeError("Failed-release-only file changed; recovery refused: " + name)
+        if actual is not None:
             directory_for(ftp, target, name)
             ftp.delete(PurePosixPath(name).name)
     verify_inventory(ftp, target, files, added)
@@ -559,10 +610,15 @@ def rollback(ftp, target, archive, expected_failed_release, *, health_check=heal
         verified_put(ftp, OFFLINE, b"<html><body>POS rollback recovery in progress</body></html>\n")
     sleeper(15)
     for name, data in sorted(payloads.items()):
+        if name not in failed["files"] and remote_hash_or_none(ftp, target, name) is None:
+            verify_new_paths(ftp, target, {}, {name: healthy_state["files"][name]})
         directory_for(ftp, target, name)
         verified_put(ftp, PurePosixPath(name).name, data)
     for name in added:
-        if remote_hash_or_none(ftp, target, name) is not None:
+        actual = remote_hash_or_none(ftp, target, name)
+        if actual is not None and actual != failed["files"][name]:
+            raise RuntimeError("Failed-release-only file changed; rollback refused: " + name)
+        if actual is not None:
             directory_for(ftp, target, name)
             ftp.delete(PurePosixPath(name).name)
     verify_inventory(ftp, target, healthy_state["files"], added)
@@ -621,6 +677,9 @@ def rollback_healthy(ftp, target, recovery_artifact, expected_current_release,
     plan_file = rollback_plan_name(expected_current_release)
     plan = plan_bytes(target, current, previous_release, previous["artifact"], previous["files"], removed, approval_digest)
     planned = plan_file in names
+    newly_managed = set(previous["files"]) - set(current["files"])
+    if not planned:
+        verify_new_paths(ftp, target, current["files"], previous["files"])
     if planned:
         if ftp.get(plan_file) != plan:
             raise RuntimeError("Rollback plan differs from protected approval and artifacts")
@@ -655,11 +714,16 @@ def rollback_healthy(ftp, target, recovery_artifact, expected_current_release,
         for name, digest in sorted(previous["files"].items()):
             if remote_hash_or_none(ftp, target, name) == digest:
                 continue
+            if name in newly_managed:
+                verify_new_paths(ftp, target, {}, {name: digest})
             directory_for(ftp, target, name)
             verified_put(ftp, PurePosixPath(name).name, payloads[name])
         for name in sorted(removed):
-            if remote_hash_or_none(ftp, target, name) is None:
+            actual = remote_hash_or_none(ftp, target, name)
+            if actual is None:
                 continue
+            if actual != removed[name]:
+                raise RuntimeError("Rollback-only file changed: " + name)
             directory_for(ftp, target, name)
             ftp.delete(PurePosixPath(name).name)
         verify_inventory(ftp, target, previous["files"], removed)

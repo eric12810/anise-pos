@@ -93,6 +93,8 @@ class FakeFTP:
     def cwd(self, path):
         if path == self.target.root:
             self.path = path
+        elif path.startswith(self.target.root + "/") and path[len(self.target.root) + 1:] in self.dirs:
+            self.path = path
         elif path in self.dirs:
             self.path = self.target.root + "/" + path
         else:

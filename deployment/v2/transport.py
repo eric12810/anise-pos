@@ -59,7 +59,7 @@ class CurlFTPS:
         self.path = self._path(path)
 
     def list(self):
-        names = [PurePosixPath(line).name for line in self._run(self.path, listing=True).decode().splitlines() if line]
+        names = [line for line in self._run(self.path, listing=True).decode().splitlines() if line]
         if any(not name.isprintable() or name in {".", ".."} or "/" in name or "\\" in name for name in names):
             raise RuntimeError("Unsafe FTPS listing")
         return names

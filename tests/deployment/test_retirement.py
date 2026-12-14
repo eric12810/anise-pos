@@ -198,6 +198,74 @@ class RetirementTests(unittest.TestCase):
             self.deploy(source=corrupt)
         self.assertEqual(self.ftp.files, before)
 
+    def test_unmanaged_new_file_even_identical_blocks_before_plan(self):
+        for content in (b"unmanaged", b"new dependency"):
+            with self.subTest(content=content):
+                self.ftp.files["new.dll"] = content
+                before = self.ftp.files.copy()
+                self.ftp.events.clear()
+                with self.assertRaisesRegex(RuntimeError, "already occupied"):
+                    self.deploy()
+                self.assertEqual(self.ftp.files, before)
+                self.assertFalse(any(op in {"put", "delete", "rename", "mkdir"}
+                                     for op, _ in self.ftp.events))
+                del self.ftp.files["new.dll"]
+
+    def test_case_and_directory_collisions_block_before_plan(self):
+        for path, content, directory in (("NEW.dll", b"other", False),
+                                          ("New.dll", b"other", False),
+                                          ("new.dll", None, True)):
+            with self.subTest(path=path):
+                (self.ftp.dirs.add(path) if directory else self.ftp.files.__setitem__(path, content))
+                before = self.ftp.files.copy()
+                with self.assertRaisesRegex(RuntimeError, "collision|occupied"):
+                    self.deploy()
+                self.assertEqual(self.ftp.files, before)
+                (self.ftp.dirs.remove(path) if directory else self.ftp.files.pop(path))
+        nested = artifact(Path(self.temp.name) / "nested", {"AnisePOS.Api.dll": b"new",
+            "wwwroot/pos.html": b"pos", "newdir/child.dll": b"child",
+            "legacy-a.dll": b"old a", "legacy-b.dll": b"old b"})
+        self.ftp.dirs.add("NEWDIR")
+        with self.assertRaisesRegex(RuntimeError, "Case-insensitive"):
+            engine.staging_deploy(self.ftp, STAGING, nested, NEW, health_check=lambda _: None)
+
+    def test_source_target_case_only_rename_and_windows_alias_rejected(self):
+        renamed = artifact(Path(self.temp.name) / "renamed", {"AnisePOS.Api.dll": b"new",
+            "wwwroot/pos.html": b"pos", "LEGACY-A.DLL": b"same", "legacy-b.dll": b"old b"})
+        with self.assertRaisesRegex(ValueError, "Case-insensitive"):
+            engine.verify_new_paths(self.ftp, STAGING, model.package(self.old)[0], model.package(renamed)[0])
+        for name in ("CON.dll", "nul.txt", "LPT1", "COM9.config", "file~1.dll", "foo."):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                model.safe_name(name)
+        self.ftp.files["NEW~1.DLL"] = b"alias"
+        with self.assertRaisesRegex(RuntimeError, "Ambiguous"):
+            self.deploy()
+
+    def test_remote_listing_failure_and_late_collision_stop_safely(self):
+        before = self.ftp.files.copy()
+        self.ftp.failure = lambda op, name, _: op == "list" and name == STAGING.root
+        with self.assertRaisesRegex(RuntimeError, "injected list"):
+            self.deploy()
+        self.assertEqual(self.ftp.files, before)
+        self.ftp.failure = None
+        def inject(*_):
+            self.ftp.files["new.dll"] = b"late unmanaged"
+        with self.assertRaisesRegex(RuntimeError, "already occupied"):
+            engine.staging_deploy(self.ftp, STAGING, self.new, NEW,
+                retirement_approval=self.approval, recovery_artifact=self.old,
+                health_check=lambda _: None, maintenance_check=inject, sleeper=lambda _: None)
+        self.assertEqual(self.ftp.files["new.dll"], b"late unmanaged")
+        self.assertIn(engine.OFFLINE, self.ftp.files)
+        self.assertIn("legacy-a.dll", self.ftp.files)
+
+    def test_wrong_hosted_source_identity_stops_before_plan(self):
+        before = self.ftp.files.copy()
+        with self.assertRaisesRegex(RuntimeError, "Hosted healthy source"):
+            engine.staging_deploy(self.ftp, STAGING, self.new, NEW,
+                retirement_approval=self.approval, recovery_artifact=self.old,
+                expected_source_release="c" * 40, expected_source_artifact="0" * 64)
+        self.assertEqual(self.ftp.files, before)
+
     def test_remote_retired_hash_must_match_before_offline_marker(self):
         self.ftp.files["legacy-a.dll"] = b"external change"
         before = self.ftp.files.copy()

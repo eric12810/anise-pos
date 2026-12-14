@@ -18,6 +18,23 @@ def run(source, target, source_release, target_release):
     protected = {name: ftp.files[name] for name in protected_names}
     seed(ftp, source, source_release)
     proposal = approval(ftp, target, target_release)
+    added = sorted(set(new_files) - set(old_files))
+    if added:
+        occupied = MemoryFTPS()
+        seed(occupied, source, source_release)
+        occupied.files[added[0]] = (Path(target) / added[0]).read_bytes()
+        before = occupied.files.copy()
+        try:
+            engine.staging_deploy(occupied, STAGING, target, target_release,
+                                  retirement_approval=approval(occupied, target, target_release),
+                                  recovery_artifact=source, health_check=lambda _: None,
+                                  maintenance_check=lambda *_: None, sleeper=lambda _: None)
+            raise RuntimeError("Occupied new path was accepted")
+        except RuntimeError as error:
+            if "already occupied" not in str(error):
+                raise
+        if occupied.files != before:
+            raise RuntimeError("Collision rejection changed remote files")
     engine.staging_deploy(ftp, STAGING, target, target_release,
                           retirement_approval=proposal, recovery_artifact=source,
                           health_check=lambda _: None, maintenance_check=lambda *_: None,
@@ -56,6 +73,7 @@ def run(source, target, source_release, target_release):
             "upgrade_retired": len(set(old_files) - set(new_files)),
             "rollback_retired": len(set(new_files) - set(old_files)),
             "upgrade": "PASS", "rollback": "PASS", "interrupted_recovery": "PASS",
+            "occupied_new_path_rejected": "PASS" if added else "NOT APPLICABLE",
             "protected_preserved": True, "health": "simulated"}
 
 

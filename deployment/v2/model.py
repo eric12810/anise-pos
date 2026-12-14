@@ -11,6 +11,14 @@ SAFE = re.compile(r"[A-Za-z0-9_./-]+\Z")
 BLOCKED = {"appsettings.json", "web.config", "app_offline.htm"}
 BLOCKED_PARTS = {"data", "app_data", "logs", "keys", "dataprotection-keys", "data-protection-keys", "database", ".git"}
 BLOCKED_SUFFIXES = {".pfx", ".pem", ".key", ".bak", ".sql", ".pubxml"}
+WINDOWS_DEVICES = {"con", "prn", "aux", "nul"} | {f"{kind}{number}" for kind in ("com", "lpt") for number in range(1, 10)}
+
+
+def windows_ambiguous(name):
+    """Reject device names, 8.3 aliases and names Windows may trim or reinterpret."""
+    return (not name or name.endswith((".", " ")) or "~" in name
+            or name.split(".", 1)[0].casefold() in WINDOWS_DEVICES
+            or any(char in name for char in '<>:"\\|?*'))
 
 
 @dataclass(frozen=True)
@@ -38,7 +46,8 @@ def safe_name(name):
     if (not name or not SAFE.fullmatch(name) or path.as_posix() != name or path.is_absolute() or ".." in path.parts
             or name.startswith(".") or any(part.lower() in BLOCKED_PARTS for part in path.parts)
             or path.name.lower() in BLOCKED or path.name.lower().startswith(("appsettings", ".env", "secrets", "credentials"))
-            or path.suffix.lower() in BLOCKED_SUFFIXES):
+            or path.suffix.lower() in BLOCKED_SUFFIXES
+            or any(windows_ambiguous(part) for part in path.parts)):
         raise ValueError("Unsafe or protected package path")
     return name
 
