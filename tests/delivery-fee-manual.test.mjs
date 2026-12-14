@@ -36,7 +36,7 @@ test('order guard requires a valid manually entered fee when the quote is unavai
   const fields=Object.fromEntries(['place','notice','delivery-fee','custom-fee','custom-fee-description','delivery-address','delivery-address-2','customer-name','customer-phone','delivery-instructions','notes','estimate-minutes'].map(id=>[id,{value:'',textContent:'',className:'',disabled:false}]));
   fields['delivery-fee'].value='4.50';fields['delivery-address'].value='10 High Street';fields['custom-fee'].value='0.00';fields['estimate-minutes'].value='20';
   const requests=[];const context={state:{type:'Delivery',deliveryAddress:{postcode:'NW1 8ET'},payment:'Cash',cart:[{variantId:'v',qty:1,mods:[]}]},
-    placingOrder:false,printingDraft:false,manualDeliveryFeeOverride:false,deliveryQuote:null,selectedCustomerId:null,selectedAddressId:null,addressProvenance:'TelephoneManual',
+    placingOrder:false,printingDraft:false,manualDeliveryFeeOverride:false,deliveryQuote:null,selectedCustomerId:null,selectedAddressId:null,addressProvenance:'TelephoneManual',independentAddressBeforeGoogle:null,
     document:{querySelector:selector=>fields[selector.slice(1)]},AbortSignal:{timeout:()=>undefined},
     fetch:async(url,options)=>{requests.push({url,options});return {ok:false,json:async()=>({message:'Synthetic rejection'})}},load:()=>{}};
   vm.createContext(context);vm.runInContext(extract("document.querySelector('#place').onclick=async()=>{",'let routeVersion=0'),context);

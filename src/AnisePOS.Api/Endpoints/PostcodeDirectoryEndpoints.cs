@@ -67,6 +67,18 @@ public static class PostcodeDirectoryEndpoints
             newLast30Days = await db.PostcodeStreets.CountAsync(x => x.CreatedAtUtc >= DateTimeOffset.UtcNow.AddDays(-30), ct),
             usage = metrics.Snapshot()
         }));
+        management.MapGet("/recovery-preview", async (AniseDbContext db, CancellationToken ct) =>
+            Results.Ok(await HistoricalStreetRecovery.PreviewAsync(db, ct)));
+        management.MapPost("/recover", async (RecoveryRequest request, AniseDbContext db, ClaimsPrincipal staff, CancellationToken ct) =>
+        {
+            try
+            {
+                var result = await HistoricalStreetRecovery.ApplyAsync(db, request,
+                    staff.FindFirstValue(ClaimTypes.NameIdentifier) ?? "unknown", ct);
+                return Results.Ok(result);
+            }
+            catch (ArgumentException error) { return Results.BadRequest(new { message = error.Message }); }
+        });
         management.MapPost("", async (DirectoryEdit request, AniseDbContext db, ClaimsPrincipal staff, CancellationToken ct) =>
         {
             var postcode = PostcodeDirectory.FormatPostcode(request.Postcode);

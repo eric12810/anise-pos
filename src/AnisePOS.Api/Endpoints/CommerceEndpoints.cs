@@ -438,7 +438,8 @@ public static class CommerceEndpoints
                     return Invalid("customerAddressId", "The selected saved address is unavailable or does not match this customer and delivery address.");
             }
             var association = await new CustomerManagement(db).AssociateAsync(order.CustomerPhone, order.CustomerName,
-                order.DeliveryAddress, order.OrderType == OrderType.Delivery, true, request.CustomerId);
+                order.DeliveryAddress, order.OrderType == OrderType.Delivery, true, request.CustomerId,
+                addressProvenance: AddressProvenance.ForPos(request.AddressProvenance));
             if (request.CustomerId.HasValue && association.Customer?.Id != request.CustomerId)
                 return Invalid("customerId", "The selected customer is unavailable or does not match this telephone number.");
             if (association.Customer is not null)
@@ -447,6 +448,8 @@ public static class CommerceEndpoints
                 if (association.Address is not null)
                 {
                     order.CustomerAddress = association.Address;
+                    order.AddressProvenance = AddressProvenance.ForPosOrder(request.AddressProvenance,
+                        association.Address.AddressProvenance, db.Entry(association.Address).State != EntityState.Added);
                     order.DeliveryInstructions = request.DeliveryInstructions?.Trim() ?? association.Address.DeliveryInstructions;
                     if (db.Entry(association.Address).State == EntityState.Added)
                         association.Address.DeliveryInstructions = request.DeliveryInstructions?.Trim();
@@ -468,10 +471,14 @@ public static class CommerceEndpoints
             await tx.CommitAsync();
             await PostcodeDirectory.LearnAfterOrderAsync(scopes, order.DeliveryAddress, order.AddressProvenance,
                 config, loggerFactory.CreateLogger("PostcodeDirectory"));
+            await PostcodeDirectory.LearnIndependentBeforeGoogleAsync(scopes, order.DeliveryAddress,
+                request.IndependentAddressBeforeGoogle, order.AddressProvenance,
+                config, loggerFactory.CreateLogger("PostcodeDirectory"));
             return Results.Created($"/api/orders/{order.OrderNumber}", new CreateOrderResponse(order.OrderNumber, order.Status, order.Total));
         });
 
-        orders.MapPost("/customer-address", async (SaveCustomerAddressRequest request, AniseDbContext db) =>
+        orders.MapPost("/customer-address", async (SaveCustomerAddressRequest request, AniseDbContext db,
+            IServiceScopeFactory scopes, IConfiguration config, ILoggerFactory loggerFactory) =>
         {
             if (!ValidSavedCustomerAddress(request.Name, request.Phone, request.Postcode, request.AddressLine1, request.AddressLine2))
                 return Results.ValidationProblem(new Dictionary<string, string[]> { ["customerAddress"] = ["Enter a valid phone number, postcode and address line 1. Check field lengths."] });
@@ -480,7 +487,8 @@ public static class CommerceEndpoints
             if (!CustomerManagement.TryParseAddress(addressText, out _))
                 return Invalid("customerAddress", "Enter a complete UK postcode and address.");
             await using var addressTx = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
-            var result = await new CustomerManagement(db).AssociateAsync(request.Phone, request.Name, addressText, true, false, request.CustomerId);
+            var result = await new CustomerManagement(db).AssociateAsync(request.Phone, request.Name, addressText, true, false,
+                request.CustomerId, addressProvenance: AddressProvenance.ForPos(request.AddressProvenance));
             if (request.CustomerId.HasValue && result.Customer?.Id != request.CustomerId)
                 return Invalid("customerId", "The selected customer does not match this telephone number.");
             if (result.Match == CustomerMatch.Ambiguous)
@@ -493,7 +501,16 @@ public static class CommerceEndpoints
                 result.Address.DeliveryInstructions = request.DeliveryInstructions?.Trim();
             await db.SaveChangesAsync();
             await addressTx.CommitAsync();
-            return Results.Ok(new { message = "Customer address saved.", customerId = result.Customer.Id, addressId = result.Address.Id });
+            var provenance = AddressProvenance.ForStored(result.Address.AddressProvenance);
+            var learning = await PostcodeDirectory.LearnAfterSaveAsync(scopes, addressText, provenance, config,
+                loggerFactory.CreateLogger("PostcodeDirectory"));
+            var independentLearning = await PostcodeDirectory.LearnIndependentBeforeGoogleAsync(scopes, addressText,
+                request.IndependentAddressBeforeGoogle, provenance, config,
+                loggerFactory.CreateLogger("PostcodeDirectory"));
+            return Results.Ok(new { message = "Customer address saved.", customerId = result.Customer.Id,
+                addressId = result.Address.Id, addressProvenance = provenance,
+                streetLearned = learning is DirectoryLearningResult.Inserted or DirectoryLearningResult.Existing ||
+                    independentLearning is DirectoryLearningResult.Inserted or DirectoryLearningResult.Existing });
         });
 
         orders.MapGet("/address-by-phone", async (string phone, Guid? customerId, AniseDbContext db) =>
@@ -517,7 +534,8 @@ public static class CommerceEndpoints
                     customerId = customer.Id, phone = customer.Phone,
                     addresses = customer.Addresses.Where(a => !a.IsArchived && !string.IsNullOrWhiteSpace(a.Line1) && !string.IsNullOrWhiteSpace(a.Postcode))
                         .OrderByDescending(a => a.LastUsedAtUtc).ThenByDescending(a => a.IsDefault).ThenByDescending(a => a.CreatedAtUtc)
-                        .Select(a => new { addressId = a.Id, a.Label, a.Line1, a.Line2, a.City, a.Postcode, a.DeliveryInstructions, a.IsDefault, a.LastUsedAtUtc }),
+                        .Select(a => new { addressId = a.Id, a.Label, a.Line1, a.Line2, a.City, a.Postcode,
+                            a.AddressProvenance, a.DeliveryInstructions, a.IsDefault, a.LastUsedAtUtc }),
                     deliveryAddress = string.Join("\n", new[] { savedAddress.Postcode, savedAddress.Line1, savedAddress.Line2 }.Where(part => !string.IsNullOrWhiteSpace(part))) });
             if (customer is not null)
                 return Results.Ok(new { customerId = customer.Id, customerName = string.Join(" ", new[] { customer.FirstName, customer.LastName }.Where(part => !string.IsNullOrWhiteSpace(part))), phone = customer.Phone, addresses = Array.Empty<object>() });
@@ -705,8 +723,8 @@ public sealed record UpdateProductRequest(Guid CategoryId, string Name, string? 
 public sealed record UpdateVariantRequest(string Name, decimal Price, bool IsAvailable);
 public sealed record UpdateModifierGroupRequest(string Name, int MinimumSelections, int MaximumSelections);
 public sealed record UpdateModifierRequest(string Name, decimal PriceAdjustment, bool IsAvailable);
-public sealed record CreateOrderRequest(Guid? CustomerId, OrderType OrderType, PaymentMethod PaymentMethod, string? CustomerName, string? CustomerPhone, string? Notes, string? DeliveryAddress, decimal DeliveryFee, string? CustomFeeDescription, decimal CustomFee, string? Source, List<CreateOrderLineRequest> Lines, int? EstimatedMinutes = null, Guid? CustomerAddressId = null, string? DeliveryInstructions = null, string? AddressProvenance = null);
-public sealed record SaveCustomerAddressRequest(string Name, string Phone, string Postcode, string AddressLine1, string? AddressLine2, Guid? CustomerId = null, string? DeliveryInstructions = null);
+public sealed record CreateOrderRequest(Guid? CustomerId, OrderType OrderType, PaymentMethod PaymentMethod, string? CustomerName, string? CustomerPhone, string? Notes, string? DeliveryAddress, decimal DeliveryFee, string? CustomFeeDescription, decimal CustomFee, string? Source, List<CreateOrderLineRequest> Lines, int? EstimatedMinutes = null, Guid? CustomerAddressId = null, string? DeliveryInstructions = null, string? AddressProvenance = null, string? IndependentAddressBeforeGoogle = null);
+public sealed record SaveCustomerAddressRequest(string Name, string Phone, string Postcode, string AddressLine1, string? AddressLine2, Guid? CustomerId = null, string? DeliveryInstructions = null, string? AddressProvenance = null, string? IndependentAddressBeforeGoogle = null);
 public sealed record CreateOrderLineRequest(Guid VariantId, int Quantity, List<Guid> ModifierIds, string? Notes = null);
 public sealed record MenuCategoryResponse(Guid Id, string Name, string Slug, List<MenuProductResponse> Products);
 public sealed record MenuProductResponse(Guid Id, string Name, string Slug, string? Description, bool IsVegan, string? VeganSection, string? ChineseName, string? ImageUrl, List<MenuVariantResponse> Variants, List<MenuModifierGroupResponse> ModifierGroups);
