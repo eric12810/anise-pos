@@ -62,3 +62,47 @@ jobs:
         env:
           SOURCE_RELEASE: '${{ steps.source.outputs.release }}'
           V2_RECOVERY_READ_TOKEN: '${{ secrets.V2_RECOVERY_READ_TOKEN }}'
+
+  rehearse:
+    name: Rehearse offline upgrade from private Release
+    needs: preserve
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: '${{ github.sha }}', persist-credentials: false}
+      # This runner has no copy of the original Actions artifact. It uses only
+      # the immutable private Release for the healthy .NET 9 source bytes.
+      - name: Retrieve exact source from private GitHub Release
+        run: >-
+          python3 -m deployment.v2.github_recovery_store resolve
+          --environment staging
+          --release '75dc1158425287f9a7fb56a7bc1d88b2cee497d6'
+          --manifest 'affe698460392126ab76b43ee77b61825cbc49be76afc0850462f7d6c3cf87ec'
+          --destination recovery/source
+        env:
+          V2_RECOVERY_READ_TOKEN: '${{ secrets.V2_RECOVERY_READ_TOKEN }}'
+      - uses: actions/setup-dotnet@v4
+        with: {dotnet-version: '11.0.101'}
+      - run: dotnet restore src/AnisePOS.Api/AnisePOS.Api.csproj
+      - run: >-
+          dotnet publish src/AnisePOS.Api/AnisePOS.Api.csproj
+          --configuration Release --no-restore --no-self-contained
+          -p:UseAppHost=false --output artifacts/staging
+      - name: Ensure Brotli CLI is available
+        run: |
+          if ! command -v brotli >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y brotli
+          fi
+      - run: python3 scripts/build-web-assets.py artifacts/staging/wwwroot
+      - run: python3 scripts/review-staging-package.py > /dev/null
+      - run: python3 -m deployment.v2.prepare artifacts/staging
+      - name: Rehearse exact managed inventories with fake FTPS
+        run: >-
+          python3 tests/deployment/rehearse_exact_packages.py
+          --source recovery/source
+          --target artifacts/staging
+          --source-release '75dc1158425287f9a7fb56a7bc1d88b2cee497d6'
+          --target-release '${{ github.sha }}'

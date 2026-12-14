@@ -71,6 +71,11 @@ again. This is storage only: no Winserve, FTPS, health endpoint or database
 connection. Its protected staging read/write credentials must be provisioned
 before it can pass. The GitHub Release remains a candidate recovery artifact
 until the actual hosted healthy pointer is checked in a later staging preflight.
+The workflow's separate offline rehearsal job starts on a fresh runner with
+no original Actions artifact. It retrieves the Release with the read token,
+builds the current .NET 11 package, and uses fake FTPS to verify upgrade,
+interrupted recovery, reverse rollback, full file hashes and protected files.
+Its simulated health check does not establish IIS or Windows compatibility.
 The retained Actions ZIP itself has SHA-256
 `fd473a7808bf3958537ca6a0bf36ae752c1752e6392c278e75d2aae4684643ec`;
 its extracted package has 164 managed files. Existing
