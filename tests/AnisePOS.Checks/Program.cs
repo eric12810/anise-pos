@@ -80,7 +80,7 @@ if (!CallerEventStore.CanTransition(null, "ringing") ||
 Console.WriteLine("Passed caller lifecycle transitions.");
 
 using (var model = new AniseDbContext(new DbContextOptionsBuilder<AniseDbContext>()
-           .UseSqlServer("Server=localhost;Database=offline-model-check").Options))
+           .UseSqlServer("Server=localhost;Database=offline-model-check", sql => sql.UseCompatibilityLevel(150)).Options))
 {
     var columns = ProductionSchemaRequirements.MappedColumns(model.Model);
     if (columns.Length == 0 || columns.Any(x => x.EndsWith('.')) ||

@@ -8,7 +8,7 @@ using Microsoft.EntityFrameworkCore.Metadata;
 // The credential must belong to a separately verified read-only SQL login.
 if (args.Length == 1 && args[0] == "--check-model")
 {
-    var offlineOptions = new DbContextOptionsBuilder<AniseDbContext>().UseSqlServer("Server=localhost;Database=offline-model-check").Options;
+    var offlineOptions = new DbContextOptionsBuilder<AniseDbContext>().UseSqlServer("Server=localhost;Database=offline-model-check", sql => sql.UseCompatibilityLevel(150)).Options;
     await using var offlineContext = new AniseDbContext(offlineOptions);
     Console.WriteLine("Mapped SQL columns: " + ProductionSchemaRequirements.MappedColumns(offlineContext.Model).Length);
     return;
@@ -48,7 +48,7 @@ try
     await using (var reader = await command.ExecuteReaderAsync())
         while (await reader.ReadAsync()) columns.Add(reader.GetString(0));
 
-    var options = new DbContextOptionsBuilder<AniseDbContext>().UseSqlServer(builder.ConnectionString).Options;
+    var options = new DbContextOptionsBuilder<AniseDbContext>().UseSqlServer(builder.ConnectionString, sql => sql.UseCompatibilityLevel(150)).Options;
     await using var context = new AniseDbContext(options);
     var required = ProductionSchemaRequirements.MappedColumns(context.Model);
     var missing = required.Where(column => !columns.Contains(column)).OrderBy(x => x).ToArray();

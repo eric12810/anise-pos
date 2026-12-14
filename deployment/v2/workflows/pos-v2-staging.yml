@@ -17,7 +17,7 @@ jobs:
           git fetch --no-tags --depth=1 origin staging
           test "$(git rev-parse HEAD)" = "$(git rev-parse origin/staging)"
       - uses: actions/setup-dotnet@v4
-        with: {dotnet-version: '9.0.x'}
+        with: {dotnet-version: '11.0.101'}
       - run: dotnet restore AnisePOS.sln
       - run: dotnet build AnisePOS.sln --configuration Release --no-restore
       - run: dotnet run --project tests/AnisePOS.Checks --configuration Release --no-build

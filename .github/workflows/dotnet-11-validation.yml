@@ -22,11 +22,10 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      # Phase 2 establishes the current .NET 9 baseline.
-      # Change this SDK together with the project targets in Phase 3.
+      # Match global.json; the .NET 9 baseline is retained in its earlier run.
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '9.0.x'
+          dotnet-version: '11.0.101'
       - name: SDK information
         run: dotnet --info
       - name: Restore solution
@@ -60,7 +59,7 @@ jobs:
         run: python3 scripts/review-staging-package.py
       - name: Prepare V2 package locally
         run: python3 -m deployment.v2.prepare artifacts/staging
-      - name: Capture baseline file inventory
+      - name: Capture migration file inventory
         run: |
           mkdir -p artifacts/migration-validation
           find artifacts/staging -type f -printf '%P\n' | LC_ALL=C sort > artifacts/migration-validation/package-files.txt
