@@ -35,8 +35,10 @@ class FakeGitHub:
             raise github.GitHubStoreError("invalid credential", 401)
         if method != "GET" and token != "writer":
             raise github.GitHubStoreError("insufficient permissions", 403)
-        if self.fail and self.fail(method, path, len(self.calls)):
-            raise github.GitHubStoreError("temporary API failure", 503)
+        failure = self.fail(method, path, len(self.calls)) if self.fail else None
+        if failure:
+            status = failure if type(failure) is int else 503
+            raise github.GitHubStoreError("rate limited" if status == 429 else "temporary API failure", status)
         base = "/repos/" + github.REPOSITORY
         if path == base and method == "GET":
             return 200, self._encode({"full_name": github.REPOSITORY,
@@ -247,6 +249,10 @@ class GitHubRecoveryTests(unittest.TestCase):
         self.fake.fail = lambda method, path, _: method == "GET" and "/assets/" in path
         with self.assertRaises(github.GitHubStoreError):
             self.resolve()
+        self.fake.fail = lambda method, path, _: 429 if method == "GET" and "/releases/tags/" in path else None
+        with self.assertRaises(github.GitHubStoreError) as limited:
+            self.resolve()
+        self.assertEqual(limited.exception.status, 429)
         self.fake.fail = lambda method, path, _: method == "GET" and path.endswith("/releases/tags/" + github.tag_name("staging", OLD, self.source_hash))
         with self.assertRaises(github.GitHubStoreError):
             self.resolve()
