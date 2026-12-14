@@ -182,7 +182,7 @@ public static class HistoricalStreetRecovery
                     : candidate.Sources.All(x => x == "Saved address") ? "RecoveredSavedAddress" : "RecoveredMixed";
                 var newId = Guid.NewGuid();
                 // The range lock and unique key make simultaneous recovery requests idempotent.
-                await db.Database.ExecuteSqlInterpolatedAsync($"""
+                await db.Database.ExecuteSqlAsync($"""
                     IF NOT EXISTS (SELECT 1 FROM dbo.PostcodeStreets WITH (UPDLOCK, HOLDLOCK)
                                    WHERE NormalizedPostcode = {normalizedPostcode} AND NormalizedStreetName = {streetKey})
                         INSERT INTO dbo.PostcodeStreets

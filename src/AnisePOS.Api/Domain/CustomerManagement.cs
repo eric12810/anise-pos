@@ -16,7 +16,7 @@ public sealed class CustomerManagement(AniseDbContext db)
     {
         var normalized = TelephoneNumbers.Normalize(phone);
         if (normalized is null) return new(CustomerMatch.InvalidPhone, null, null);
-        await db.Database.ExecuteSqlInterpolatedAsync($"DECLARE @result int; EXEC @result = sp_getapplock @Resource={"C" + normalized}, @LockMode={"Exclusive"}, @LockOwner={"Transaction"}, @LockTimeout={10000}; IF @result < 0 THROW 51000, 'Customer lock unavailable', 1", ct);
+        await db.Database.ExecuteSqlAsync($"DECLARE @result int; EXEC @result = sp_getapplock @Resource={"C" + normalized}, @LockMode={"Exclusive"}, @LockOwner={"Transaction"}, @LockTimeout={10000}; IF @result < 0 THROW 51000, 'Customer lock unavailable', 1", ct);
         var suffix = normalized[^7..];
         var candidates = await db.Customers.Include(c => c.Addresses)
             .Where(c => !c.IsArchived && (c.NormalizedPhone == normalized ||

@@ -195,7 +195,7 @@ public static class PostcodeDirectory
             var newId = Guid.NewGuid();
             // Key-range lock and unique index serialize concurrent first observations.
             // ConfirmationCount remains 1: repeat orders do not prove independent people.
-            await db.Database.ExecuteSqlInterpolatedAsync($"""
+            await db.Database.ExecuteSqlAsync($"""
                 SET XACT_ABORT ON;
                 BEGIN TRANSACTION;
                 IF NOT EXISTS (SELECT 1 FROM dbo.PostcodeStreets WITH (UPDLOCK, HOLDLOCK)
