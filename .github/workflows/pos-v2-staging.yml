@@ -7,7 +7,7 @@ on:
       operation:
         description: Staging operation
         type: choice
-        options: [deploy, recover]
+        options: [deploy, recover, rollback-healthy]
         default: deploy
         required: true
       healthy_run_id:
@@ -15,6 +15,9 @@ on:
         type: string
       failed_release:
         description: Recovery only — failed release commit SHA
+        type: string
+      current_release:
+        description: Healthy rollback only — exact current release commit SHA
         type: string
 permissions: {contents: read, actions: read}
 concurrency: {group: anise-pos-staging, cancel-in-progress: false}
@@ -70,8 +73,19 @@ jobs:
         with: {ref: '${{ github.sha }}', persist-credentials: false}
       - uses: actions/download-artifact@v4
         with: {name: 'anise-pos-v2-${{ github.sha }}', path: artifacts/staging}
+      - name: Retain exact target in protected recovery store when configured
+        if: vars.V2_STAGING_RECOVERY_STORE_ROOT != ''
+        run: python3 -m deployment.v2.recovery_store retain --environment staging --release '${{ github.sha }}' --package artifacts/staging
+        env:
+          V2_STAGING_RECOVERY_STORE_ROOT: '${{ vars.V2_STAGING_RECOVERY_STORE_ROOT }}'
       - name: Install exact artifact and verify application health
-        run: python3 -m deployment.v2.cli staging-deploy --environment staging --release '${{ github.sha }}'
+        run: |
+          python3 -c 'import os,pathlib; v=os.environ.get("V2_STAGING_RETIREMENT_APPROVAL", ""); pathlib.Path("retirement-approval.json").write_text(v) if v else None'
+          if test -s retirement-approval.json; then
+            python3 -m deployment.v2.cli staging-deploy --environment staging --release '${{ github.sha }}' --retirement-approval retirement-approval.json
+          else
+            python3 -m deployment.v2.cli staging-deploy --environment staging --release '${{ github.sha }}'
+          fi
         env: &staging_env
           V2_ACTIVATED: 'yes'
           V2_STAGING_FTPS_HOST: '${{ secrets.STAGING_FTPS_HOST }}'
@@ -80,6 +94,8 @@ jobs:
           V2_STAGING_FTPS_ROOT: /stageposftp/wwwroot
           V2_STAGING_SITE_URL: https://pos-staging.loveanise.co.uk
           V2_STAGING_DATABASE: anisedb
+          V2_STAGING_RECOVERY_STORE_ROOT: '${{ vars.V2_STAGING_RECOVERY_STORE_ROOT }}'
+          V2_STAGING_RETIREMENT_APPROVAL: '${{ secrets.V2_STAGING_RETIREMENT_APPROVAL }}'
   recover:
     name: Recover last healthy staging artifact
     if: github.ref == 'refs/heads/staging' && github.event_name == 'workflow_dispatch' && inputs.operation == 'recover'
@@ -112,3 +128,27 @@ jobs:
           V2_STAGING_SITE_URL: https://pos-staging.loveanise.co.uk
           V2_STAGING_DATABASE: anisedb
           V2_STAGING_RECOVERY_APPROVAL: RECOVER POS STAGING
+  rollback_healthy:
+    name: Restore previous healthy staging application
+    if: github.ref == 'refs/heads/staging' && github.event_name == 'workflow_dispatch' && inputs.operation == 'rollback-healthy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: '${{ github.sha }}', persist-credentials: false}
+      - name: Restore exact retained previous package
+        run: |
+          python3 -c 'import os,pathlib; pathlib.Path("retirement-approval.json").write_text(os.environ["V2_STAGING_RETIREMENT_APPROVAL"])'
+          python3 -m deployment.v2.cli staging-rollback --environment staging --release '${{ inputs.current_release }}' --retirement-approval retirement-approval.json
+        env:
+          V2_ACTIVATED: 'yes'
+          V2_STAGING_RECOVERY_APPROVAL: RECOVER POS STAGING
+          V2_STAGING_RETIREMENT_APPROVAL: '${{ secrets.V2_STAGING_RETIREMENT_APPROVAL }}'
+          V2_STAGING_RECOVERY_STORE_ROOT: '${{ vars.V2_STAGING_RECOVERY_STORE_ROOT }}'
+          V2_STAGING_FTPS_HOST: '${{ secrets.STAGING_FTPS_HOST }}'
+          V2_STAGING_FTPS_USER: stageposftp
+          V2_STAGING_FTPS_PASSWORD: '${{ secrets.STAGING_FTPS_PASSWORD }}'
+          V2_STAGING_FTPS_ROOT: /stageposftp/wwwroot
+          V2_STAGING_SITE_URL: https://pos-staging.loveanise.co.uk
+          V2_STAGING_DATABASE: anisedb

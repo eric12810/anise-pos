@@ -28,6 +28,11 @@ jobs:
           run-id: '${{ inputs.staging_run_id }}'
           name: '${{ steps.resolve.outputs.artifact_name }}'
           path: artifacts/staging
+      - name: Retain exact target in protected recovery store when configured
+        if: vars.V2_PRODUCTION_RECOVERY_STORE_ROOT != ''
+        run: python3 -m deployment.v2.recovery_store retain --environment production --release '${{ steps.resolve.outputs.release }}' --package artifacts/staging
+        env:
+          V2_PRODUCTION_RECOVERY_STORE_ROOT: '${{ vars.V2_PRODUCTION_RECOVERY_STORE_ROOT }}'
       - name: Load protected Winserve, SQL, runtime and backup evidence
         run: python3 -c 'import os,pathlib; pathlib.Path("preflight.json").write_text(os.environ["V2_PRODUCTION_PREFLIGHT_EVIDENCE"])'
         env:
@@ -54,6 +59,8 @@ jobs:
           V2_PRODUCTION_FTPS_ROOT: /wwwroot
           V2_PRODUCTION_SITE_URL: https://pos.loveanise.co.uk
           V2_PRODUCTION_DATABASE: anisedatabase
+          V2_PRODUCTION_RECOVERY_STORE_ROOT: '${{ vars.V2_PRODUCTION_RECOVERY_STORE_ROOT }}'
+          V2_PRODUCTION_RETIREMENT_APPROVAL: '${{ secrets.V2_PRODUCTION_RETIREMENT_APPROVAL }}'
       - uses: actions/upload-artifact@v4
         with:
           name: pos-v2-production-before-${{ github.run_id }}
@@ -61,5 +68,11 @@ jobs:
           if-no-files-found: error
           retention-days: 90
       - name: Install exact staging artifact and verify health
-        run: python3 -m deployment.v2.cli deploy --environment production --evidence preflight.json --db-probe db-probe.json --release '${{ steps.resolve.outputs.release }}'
+        run: |
+          python3 -c 'import os,pathlib; v=os.environ.get("V2_PRODUCTION_RETIREMENT_APPROVAL", ""); pathlib.Path("retirement-approval.json").write_text(v) if v else None'
+          if test -s retirement-approval.json; then
+            python3 -m deployment.v2.cli deploy --environment production --evidence preflight.json --db-probe db-probe.json --release '${{ steps.resolve.outputs.release }}' --retirement-approval retirement-approval.json
+          else
+            python3 -m deployment.v2.cli deploy --environment production --evidence preflight.json --db-probe db-probe.json --release '${{ steps.resolve.outputs.release }}'
+          fi
         env: *production_env
