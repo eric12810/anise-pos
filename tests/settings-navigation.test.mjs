@@ -40,7 +40,7 @@ test('POS loads categories and dishes without the removed Settings link ID', asy
       requests.push(url);
       return {ok: true, json: async () => url === '/api/staff/me' ? {name: 'Test Staff', role: 'Owner'} : menu};
     },
-    renderMenu: () => {rendered = true;},
+    renderMenu: () => {rendered = true;}, restoreDraft: () => {},
   };
   vm.createContext(context);
   vm.runInContext(html.slice(start, end), context);

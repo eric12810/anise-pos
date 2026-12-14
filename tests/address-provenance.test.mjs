@@ -14,7 +14,7 @@ function setup(){
   const fields={'#delivery-address':{value:''},'#delivery-address-2':{value:''},'#delivery-instructions':{value:''},'#route-summary':{textContent:''}};
   const context={addressProvenance:'Unknown',addressSourceLocked:false,selectedAddressId:null,selectedPlace:null,routeVersion:0,
     state:{deliveryAddress:{}},savedSuggestions:{close(){}},switchToManualSearch(){},clearLocalLookup(){},
-    document:{querySelector:key=>fields[key]},invalidateDeliveryQuote(){},setPostcodeSearchValue(){},markDeliveryEdited(){},renderSavedAddresses(){}};
+    document:{querySelector:key=>fields[key]},invalidateDeliveryQuote(){},setPostcodeSearchValue(){},markDeliveryEdited(){},renderSavedAddresses(){},saveDraft(){}};
   vm.createContext(context);vm.runInContext(pos.slice(begin,end),context);
   return {context,fields};
 }

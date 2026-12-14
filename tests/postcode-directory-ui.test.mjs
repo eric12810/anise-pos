@@ -23,7 +23,7 @@ function setup(){
     switchToManualSearch:()=>counts.manual++,clearLocalLookup:()=>counts.local++,
     savedSuggestions:{close:()=>{}},renderSavedAddresses:()=>{},
     setPostcodeSearchValue:value=>{manualPostcode.value=value},invalidateDeliveryQuote:()=>{counts.fee++;elements['delivery-fee'].value='0.00';context.manualDeliveryFeeOverride=false},
-    markDeliveryEdited:()=>context.deliveryEditVersion++,quoteDelivery:()=>counts.quote++,scheduleRoute:()=>counts.route++,
+    markDeliveryEdited:()=>context.deliveryEditVersion++,quoteDelivery:()=>counts.quote++,scheduleRoute:()=>counts.route++,saveDraft:()=>{},
     fetch:()=>{counts.fetch++;throw Error('Unexpected request')}
   };
   vm.createContext(context);vm.runInContext(source,context);

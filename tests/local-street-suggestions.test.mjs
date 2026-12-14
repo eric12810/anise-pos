@@ -19,7 +19,7 @@ function setup(results){
     addressProvenance:'Unknown',selectedPlace:null,routeVersion:0,
     clearTimeout:()=>{},setTimeout:fn=>{timers.push(fn);return timers.length},AbortSignal:{timeout:()=>undefined},encodeURIComponent,
     document:{querySelector:selector=>({'#delivery-address-2':line2,'#route-summary':routeSummary}[selector])},
-    invalidateDeliveryQuote:()=>{},quoteDelivery:()=>{},scheduleRoute:()=>{},
+    invalidateDeliveryQuote:()=>{},quoteDelivery:()=>{},scheduleRoute:()=>{},saveDraft:()=>{},
     fetch:(url)=>{requests.push(url);if(url.includes('/usage'))return Promise.resolve({ok:true});const value=results[url.split('postcode=')[1]];return Promise.resolve({ok:true,json:async()=>value})}
   };
   vm.createContext(context);
