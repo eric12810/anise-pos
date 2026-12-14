@@ -35,12 +35,41 @@ class Target:
 
 def safe_name(name):
     path = PurePosixPath(name)
-    if (not name or not SAFE.fullmatch(name) or path.is_absolute() or ".." in path.parts
+    if (not name or not SAFE.fullmatch(name) or path.as_posix() != name or path.is_absolute() or ".." in path.parts
             or name.startswith(".") or any(part.lower() in BLOCKED_PARTS for part in path.parts)
             or path.name.lower() in BLOCKED or path.name.lower().startswith(("appsettings", ".env", "secrets", "credentials"))
             or path.suffix.lower() in BLOCKED_SUFFIXES):
         raise ValueError("Unsafe or protected package path")
     return name
+
+
+def distinct_paths(names):
+    """Windows/IIS paths must not differ only by case."""
+    folded = {}
+    paths = list(names)
+    files = {name.casefold() for name in paths}
+    for name in paths:
+        safe_name(name)
+        parts = PurePosixPath(name).parts
+        for length in range(1, len(parts) + 1):
+            prefix = "/".join(parts[:length])
+            key = prefix.casefold()
+            if key in folded and folded[key] != prefix:
+                raise ValueError("Case-insensitive managed path collision")
+            folded[key] = prefix
+            if length < len(parts) and key in files:
+                raise ValueError("Managed file conflicts with a directory")
+
+
+def strict_json(raw):
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate JSON key")
+            result[key] = value
+        return result
+    return json.loads(raw, object_pairs_hook=unique)
 
 
 def package(root):
@@ -62,6 +91,7 @@ def package(root):
         if sha256(path.read_bytes()).hexdigest() != digest:
             raise ValueError("Package checksum mismatch")
         files[name] = digest
+    distinct_paths(files)
     entries = list(root.rglob("*"))
     if any(p.is_symlink() for p in entries):
         raise ValueError("Package contains a symbolic link")
@@ -74,10 +104,10 @@ def package(root):
 
 
 def state_bytes(target, release, artifact, phase, files, previous=None, history=None):
-    if phase not in {"uploaded", "installed", "healthy", "failed"} or not COMMIT.fullmatch(release) or not SHA.fullmatch(artifact):
+    if phase not in {"uploaded", "installed", "healthy", "failed", "recovered"} or not COMMIT.fullmatch(release) or not SHA.fullmatch(artifact):
         raise ValueError("Invalid release state")
     history = history or [phase]
-    if history[-1] != phase or any(item not in {"uploaded", "installed", "healthy", "failed"} for item in history):
+    if history[-1] != phase or any(item not in {"uploaded", "installed", "healthy", "failed", "recovered"} for item in history):
         raise ValueError("Invalid release transition history")
     return (json.dumps({"version": 2, "environment": target.name, "application": target.url,
                         "release": release, "artifact": artifact, "phase": phase,
@@ -85,18 +115,19 @@ def state_bytes(target, release, artifact, phase, files, previous=None, history=
 
 
 def parse_state(raw, target):
-    obj = json.loads(raw)
+    obj = strict_json(raw)
     if (obj.get("version") != 2 or obj.get("environment") != target.name
-            or obj.get("application") != target.url or obj.get("phase") not in {"uploaded", "installed", "healthy", "failed"}
+            or obj.get("application") != target.url or obj.get("phase") not in {"uploaded", "installed", "healthy", "failed", "recovered"}
             or not COMMIT.fullmatch(obj.get("release", "")) or not SHA.fullmatch(obj.get("artifact", ""))
             or not isinstance(obj.get("files"), dict)):
         raise ValueError("Invalid or foreign release state")
     if (not isinstance(obj.get("history"), list) or not obj["history"]
             or obj["history"][-1] != obj["phase"]
-            or any(item not in {"uploaded", "installed", "healthy", "failed"} for item in obj["history"])):
+            or any(item not in {"uploaded", "installed", "healthy", "failed", "recovered"} for item in obj["history"])):
         raise ValueError("Invalid release transition history")
     for name, digest in obj["files"].items():
         safe_name(name)
         if not SHA.fullmatch(digest):
             raise ValueError("Invalid release file digest")
+    distinct_paths(obj["files"])
     return obj

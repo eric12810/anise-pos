@@ -9,7 +9,8 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import zipfile
 
-from .model import package, parse_state, state_bytes
+from .model import package, parse_state, state_bytes, strict_json
+from .retirement import validate_approval, verify_source_artifact, plan_bytes, parse_plan
 
 CURRENT = ".anise-v2-current.json"
 HEALTHY = ".anise-v2-healthy.json"
@@ -18,6 +19,14 @@ OFFLINE = "app_offline.htm"
 
 def record_name(release):
     return ".anise-v2-" + release + ".json"
+
+
+def plan_name(release):
+    return ".anise-v2-plan-" + release + ".json"
+
+
+def rollback_plan_name(release):
+    return ".anise-v2-rollback-" + release + ".json"
 
 
 def read_state(ftp, target, name):
@@ -94,6 +103,40 @@ def directory_for(ftp, target, name):
         ftp.cwd(part)
 
 
+def remote_hash_or_none(ftp, target, name):
+    """Distinguish an absent file from a failed download without creating folders."""
+    ftp.cwd(target.root)
+    parts = PurePosixPath(name).parts
+    for part in parts[:-1]:
+        if part not in ftp.list():
+            return None
+        ftp.cwd(part)
+    if parts[-1] not in ftp.list():
+        return None
+    return sha256(ftp.get(parts[-1])).hexdigest()
+
+
+def verify_inventory(ftp, target, files, absent=()):
+    for name, digest in sorted(files.items()):
+        if remote_hash_or_none(ftp, target, name) != digest:
+            raise RuntimeError("Installed managed file differs from manifest: " + name)
+    for name in sorted(absent):
+        if remote_hash_or_none(ftp, target, name) is not None:
+            raise RuntimeError("Retired managed file is still present: " + name)
+    ftp.cwd(target.root)
+
+
+def retire_files(ftp, target, removed):
+    for name, digest in sorted(removed.items()):
+        if remote_hash_or_none(ftp, target, name) != digest:
+            raise RuntimeError("Managed file changed before retirement: " + name)
+        directory_for(ftp, target, name)
+        ftp.delete(PurePosixPath(name).name)
+        if remote_hash_or_none(ftp, target, name) is not None:
+            raise RuntimeError("Retired managed file remains present: " + name)
+    ftp.cwd(target.root)
+
+
 def install_files(ftp, target, root, files, verified_existing=None, known_dirs=None, progress=None):
     for name, digest in sorted(files.items()):
         # The caller has already downloaded and hashed every managed live file.
@@ -163,6 +206,15 @@ def inspect(ftp, target):
         raise RuntimeError("Existing IIS maintenance marker requires recovery review")
     if any(name.startswith(".anise-v2-") and name.endswith((".pending", ".previous")) for name in names):
         raise RuntimeError("Interrupted release-state publication requires recovery review")
+    for name in names:
+        if name.startswith(".anise-v2-plan-") and name.endswith(".json"):
+            release = name.removeprefix(".anise-v2-plan-").removesuffix(".json")
+            if record_name(release) not in names or read_state(ftp, target, record_name(release))["phase"] not in {"healthy", "recovered"}:
+                raise RuntimeError("Unresolved installation plan requires recovery review")
+        if name.startswith(".anise-v2-rollback-") and name.endswith(".json"):
+            release = name.removeprefix(".anise-v2-rollback-").removesuffix(".json")
+            if record_name(release) not in names or read_state(ftp, target, record_name(release))["phase"] != "recovered":
+                raise RuntimeError("Unresolved rollback plan requires recovery review")
     if CURRENT not in names or HEALTHY not in names:
         raise RuntimeError("V2 healthy baseline is absent; seed only after a reviewed activation")
     current = read_state(ftp, target, CURRENT)
@@ -220,22 +272,31 @@ def backup_current(ftp, target, destination):
     return current
 
 
-def deploy(ftp, target, root, release, *, health_check=health, sleeper=time.sleep):
+def deploy(ftp, target, root, release, *, health_check=health, sleeper=time.sleep,
+           retirement_approval=None, recovery_artifact=None, evidence_sink=None):
     files, artifact = package(root)
     current = inspect(ftp, target)
     if current["release"] == release and current["artifact"] == artifact and current["files"] == files:
         health_check(target.url)
         return "already healthy"
-    if record_name(release) in ftp.list():
+    if record_name(release) in ftp.list() or plan_name(release) in ftp.list():
         raise RuntimeError("Release ID already has history; refusing replay")
-    # No implicit removal: a removed DLL may still be loaded by IIS.
-    if set(current["files"]) - set(files):
-        raise RuntimeError("Artifact removes managed files; explicit compatibility review required")
+    removed, approval_digest = validate_approval(retirement_approval, target, current, release, artifact, files)
+    if removed:
+        verify_source_artifact(recovery_artifact, target, current)
+        for name, digest in removed.items():
+            if remote_hash_or_none(ftp, target, name) != digest:
+                raise RuntimeError("Managed file changed before retirement: " + name)
     changed = {name: digest for name, digest in files.items() if current["files"].get(name) != digest}
     print(f"PRODUCTION: {len(files)} managed, {len(changed)} changed, {len(files)-len(changed)} unchanged", flush=True)
+    ftp.cwd(target.root)
     for name, digest in current["files"].items():
         if sha256(ftp.get(name)).hexdigest() != digest:
             raise RuntimeError("Live managed file changed since healthy baseline: " + name)
+    plan = plan_bytes(target, current, release, artifact, files, removed, approval_digest)
+    if removed and evidence_sink is not None:
+        evidence_sink(plan)
+    publish_state(ftp, target, plan_name(release), plan)
     marker = b"<html><body>POS deployment in progress</body></html>\n"
     transitions = []
     verified_put(ftp, OFFLINE, marker)
@@ -243,6 +304,9 @@ def deploy(ftp, target, root, release, *, health_check=health, sleeper=time.slee
         sleeper(15)
         install_files(ftp, target, root, changed,
                       progress=lambda name: print("PRODUCTION installing:", name, flush=True))
+        if removed:
+            retire_files(ftp, target, removed)
+            verify_inventory(ftp, target, files, removed)
         uploaded = state_bytes(target, release, artifact, "uploaded", files, current["release"])
         transitions.append("uploaded")
         publish_state(ftp, target, record_name(release), uploaded)
@@ -271,7 +335,8 @@ def deploy(ftp, target, root, release, *, health_check=health, sleeper=time.slee
 
 
 def staging_deploy(ftp, target, root, release, *, health_check=staging_health,
-                   maintenance_check=verify_maintenance, sleeper=time.sleep):
+                   maintenance_check=verify_maintenance, sleeper=time.sleep,
+                   retirement_approval=None, recovery_artifact=None, evidence_sink=None):
     """Fast staging install using the healthy manifest as the unchanged-file baseline."""
     if target.name != "staging":
         raise ValueError("Fast deployment is staging-only")
@@ -280,12 +345,20 @@ def staging_deploy(ftp, target, root, release, *, health_check=staging_health,
     if current["release"] == release and current["artifact"] == artifact and current["files"] == files:
         health_check(target.url)
         return "already healthy"
-    if record_name(release) in ftp.list():
+    if record_name(release) in ftp.list() or plan_name(release) in ftp.list():
         raise RuntimeError("Release ID already has history; refusing replay")
-    if set(current["files"]) - set(files):
-        raise RuntimeError("Artifact removes managed files; explicit compatibility review required")
+    removed, approval_digest = validate_approval(retirement_approval, target, current, release, artifact, files)
+    if removed:
+        verify_source_artifact(recovery_artifact, target, current)
+        for name, digest in removed.items():
+            if remote_hash_or_none(ftp, target, name) != digest:
+                raise RuntimeError("Managed file changed before retirement: " + name)
     changed = {name: digest for name, digest in files.items() if current["files"].get(name) != digest}
     print(f"STAGING: {len(files)} managed, {len(changed)} changed, {len(files)-len(changed)} unchanged", flush=True)
+    plan = plan_bytes(target, current, release, artifact, files, removed, approval_digest)
+    if removed and evidence_sink is not None:
+        evidence_sink(plan)
+    publish_state(ftp, target, plan_name(release), plan)
     marker = b"<html><body>POS deployment in progress</body></html>\n"
     transitions = []
     verified_put(ftp, OFFLINE, marker)
@@ -295,6 +368,9 @@ def staging_deploy(ftp, target, root, release, *, health_check=staging_health,
         known_dirs = {str(PurePosixPath(name).parent) for name in current["files"]}
         install_files(ftp, target, root, changed, known_dirs=known_dirs,
                       progress=lambda name: print("STAGING installing:", name, flush=True))
+        if removed:
+            retire_files(ftp, target, removed)
+            verify_inventory(ftp, target, files, removed)
         uploaded = state_bytes(target, release, artifact, "uploaded", files, current["release"])
         transitions.append("uploaded")
         publish_state(ftp, target, record_name(release), uploaded)
@@ -325,31 +401,74 @@ def staging_deploy(ftp, target, root, release, *, health_check=staging_health,
 
 
 def staging_recover(ftp, target, root, expected_failed_release, *, health_check=staging_health,
-                    sleeper=time.sleep):
+                    maintenance_check=verify_maintenance, sleeper=time.sleep):
     """Restore the last healthy staging artifact without a per-deploy remote archive."""
     if target.name != "staging":
         raise ValueError("Artifact recovery is staging-only")
     files, artifact = package(root)
     ftp.cwd(target.root)
     names = set(ftp.list())
-    if OFFLINE not in names or record_name(expected_failed_release) not in names:
+    if any(name.startswith(".anise-v2-") and name.endswith((".pending", ".previous")) for name in names):
+        raise RuntimeError("Interrupted release-state publication requires review")
+    has_plan = plan_name(expected_failed_release) in names
+    has_record = record_name(expected_failed_release) in names
+    if not has_plan and (OFFLINE not in names or not has_record):
         raise RuntimeError("Expected failed release and maintenance marker are absent")
-    failed = read_state(ftp, target, record_name(expected_failed_release))
     healthy_state = read_state(ftp, target, HEALTHY)
     current = read_state(ftp, target, CURRENT)
-    if (failed["release"] != expected_failed_release or failed["phase"] != "failed"
-            or current != healthy_state or failed["previous_healthy"] != healthy_state["release"]
+    if (current != healthy_state or record_name(healthy_state["release"]) not in names
+            or read_state(ftp, target, record_name(healthy_state["release"])) != healthy_state
             or healthy_state["artifact"] != artifact or healthy_state["files"] != files):
         raise RuntimeError("Recovery artifact differs from the last verified healthy release")
-    added = sorted(set(failed["files"]) - set(files))
+    failed = read_state(ftp, target, record_name(expected_failed_release)) if has_record else None
+    if failed is not None and failed["phase"] == "recovered":
+        if OFFLINE in names:
+            raise RuntimeError("Recovered release has an unexplained maintenance marker")
+        verify_inventory(ftp, target, files, set(failed["files"]) - set(files))
+        return "already recovered"
+    if failed is not None and (failed["release"] != expected_failed_release
+                               or failed["phase"] not in {"uploaded", "installed", "failed"}
+                               or failed["previous_healthy"] != healthy_state["release"]):
+        raise RuntimeError("Failed release does not point to the healthy source")
+    if has_plan:
+        plan = strict_json(ftp.get(plan_name(expected_failed_release)))
+        target_files = plan.get("target_files")
+        target_artifact = plan.get("target_artifact_sha256")
+        parse_plan(ftp.get(plan_name(expected_failed_release)), target, healthy_state,
+                   expected_failed_release, target_artifact, target_files)
+        if failed is not None and (failed["files"] != target_files or failed["artifact"] != target_artifact):
+            raise RuntimeError("Failed release differs from installation plan")
+    else:
+        target_files = failed["files"]
+    added = sorted(set(target_files) - set(files))
+    # Verify the entire observed state before restoring any source file. A short
+    # or externally modified upload is not assumed to be the planned target.
+    for name, digest in files.items():
+        actual = remote_hash_or_none(ftp, target, name)
+        permitted = {digest, target_files[name]} if name in target_files else {digest}
+        if actual is None and (name not in target_files or target_files[name] != digest):
+            continue  # planned overwrite or retirement may be absent
+        if actual not in permitted:
+            raise RuntimeError("Source managed file has unverifiable contents: " + name)
     for name in added:
-        if sha256(ftp.get(name)).hexdigest() != failed["files"][name]:
+        actual = remote_hash_or_none(ftp, target, name)
+        if actual is not None and actual != target_files[name]:
             raise RuntimeError("Failed-release-only file changed; recovery refused: " + name)
+    ftp.cwd(target.root)
+    if OFFLINE not in names:
+        if not has_plan:
+            raise RuntimeError("Maintenance marker missing without installation plan")
+        marker = b"<html><body>POS recovery in progress</body></html>\n"
+        verified_put(ftp, OFFLINE, marker)
+        maintenance_check(target.url, marker)
     sleeper(15)
-    install_files(ftp, target, root, files)
+    install_files(ftp, target, root, files, verified_existing={name: digest for name, digest in files.items()
+                                                              if remote_hash_or_none(ftp, target, name) == digest})
     for name in added:
-        directory_for(ftp, target, name)
-        ftp.delete(PurePosixPath(name).name)
+        if remote_hash_or_none(ftp, target, name) is not None:
+            directory_for(ftp, target, name)
+            ftp.delete(PurePosixPath(name).name)
+    verify_inventory(ftp, target, files, added)
     ftp.cwd(target.root)
     ftp.delete(OFFLINE)
     try:
@@ -357,8 +476,24 @@ def staging_recover(ftp, target, root, expected_failed_release, *, health_check=
     except Exception:
         verified_put(ftp, OFFLINE, b"<html><body>POS recovery review required</body></html>\n")
         raise
-    publish_state(ftp, target, CURRENT, state_bytes(target, healthy_state["release"], healthy_state["artifact"],
-                                              "healthy", files, healthy_state["previous_healthy"], healthy_state["history"]))
+    try:
+        publish_state(ftp, target, CURRENT, state_bytes(target, healthy_state["release"], healthy_state["artifact"],
+                                                  "healthy", files, healthy_state["previous_healthy"], healthy_state["history"]))
+        if failed is not None:
+            recovered = state_bytes(target, failed["release"], failed["artifact"], "recovered", failed["files"],
+                                    failed["previous_healthy"], failed["history"] + ["recovered"])
+        else:
+            recovered = state_bytes(target, expected_failed_release, target_artifact, "recovered", target_files,
+                                    healthy_state["release"])
+        publish_state(ftp, target, record_name(expected_failed_release), recovered)
+    except Exception:
+        try:
+            ftp.cwd(target.root)
+            if OFFLINE not in ftp.list():
+                verified_put(ftp, OFFLINE, b"<html><body>POS recovery review required</body></html>\n")
+        except Exception:
+            pass
+        raise
     return "verified healthy after staging recovery"
 
 
@@ -366,11 +501,32 @@ def rollback(ftp, target, archive, expected_failed_release, *, health_check=heal
     """Restore only an exact prior healthy application archive; never touch SQL/config."""
     ftp.cwd(target.root)
     names = set(ftp.list())
-    if OFFLINE not in names or record_name(expected_failed_release) not in names:
+    if any(name.startswith(".anise-v2-") and name.endswith((".pending", ".previous")) for name in names):
+        raise RuntimeError("Interrupted release-state publication requires review")
+    has_plan = plan_name(expected_failed_release) in names
+    has_record = record_name(expected_failed_release) in names
+    if (OFFLINE not in names and not has_plan) or (not has_record and not has_plan):
         raise RuntimeError("Expected failed release and maintenance marker are absent")
-    failed = read_state(ftp, target, record_name(expected_failed_release))
     healthy_state = read_state(ftp, target, HEALTHY)
-    if failed["phase"] != "failed" or failed["previous_healthy"] != healthy_state["release"]:
+    current = read_state(ftp, target, CURRENT)
+    if (current != healthy_state or record_name(healthy_state["release"]) not in names
+            or read_state(ftp, target, record_name(healthy_state["release"])) != healthy_state):
+        raise RuntimeError("Current and last healthy states differ before rollback")
+    failed = read_state(ftp, target, record_name(expected_failed_release)) if has_record else None
+    if has_plan:
+        plan = strict_json(ftp.get(plan_name(expected_failed_release)))
+        parse_plan(ftp.get(plan_name(expected_failed_release)), target, healthy_state,
+                   expected_failed_release, plan.get("target_artifact_sha256"), plan.get("target_files"))
+        if failed is None:
+            failed = parse_state(state_bytes(target, expected_failed_release, plan["target_artifact_sha256"],
+                                             "failed", plan["target_files"], healthy_state["release"]), target)
+        elif failed["files"] != plan["target_files"] or failed["artifact"] != plan["target_artifact_sha256"]:
+            raise RuntimeError("Failed release differs from installation plan")
+    if failed["phase"] == "recovered" and OFFLINE not in names:
+        verify_inventory(ftp, target, healthy_state["files"],
+                         set(failed["files"]) - set(healthy_state["files"]))
+        return "already recovered"
+    if failed["phase"] not in {"uploaded", "installed", "failed"} or failed["previous_healthy"] != healthy_state["release"]:
         raise RuntimeError("Failed release does not point to the last verified healthy release")
     with zipfile.ZipFile(archive) as source:
         archive_state = parse_state(source.read("release-state.json"), target)
@@ -385,16 +541,28 @@ def rollback(ftp, target, archive, expected_failed_release, *, health_check=heal
                 raise RuntimeError("Recovery archive checksum mismatch")
             payloads[name] = data
     added = sorted(set(failed["files"]) - set(healthy_state["files"]))
+    for name, digest in healthy_state["files"].items():
+        actual = remote_hash_or_none(ftp, target, name)
+        permitted = {digest, failed["files"][name]} if name in failed["files"] else {digest}
+        if actual is None and (name not in failed["files"] or failed["files"][name] != digest):
+            continue
+        if actual not in permitted:
+            raise RuntimeError("Source managed file has unverifiable contents: " + name)
     for name in added:
-        if sha256(ftp.get(name)).hexdigest() != failed["files"][name]:
+        actual = remote_hash_or_none(ftp, target, name)
+        if actual is not None and actual != failed["files"][name]:
             raise RuntimeError("Failed-release-only file changed; rollback refused: " + name)
+    if OFFLINE not in names:
+        verified_put(ftp, OFFLINE, b"<html><body>POS rollback recovery in progress</body></html>\n")
     sleeper(15)
     for name, data in sorted(payloads.items()):
         directory_for(ftp, target, name)
         verified_put(ftp, PurePosixPath(name).name, data)
     for name in added:
-        directory_for(ftp, target, name)
-        ftp.delete(PurePosixPath(name).name)
+        if remote_hash_or_none(ftp, target, name) is not None:
+            directory_for(ftp, target, name)
+            ftp.delete(PurePosixPath(name).name)
+    verify_inventory(ftp, target, healthy_state["files"], added)
     ftp.cwd(target.root)
     ftp.delete(OFFLINE)
     try:
@@ -403,6 +571,111 @@ def rollback(ftp, target, archive, expected_failed_release, *, health_check=heal
         verified_put(ftp, OFFLINE, b"<html><body>POS recovery review required</body></html>\n")
         raise
     # Keep the failed release record; current points back to the historical healthy one.
-    publish_state(ftp, target, CURRENT, state_bytes(target, healthy_state["release"], healthy_state["artifact"],
-                                              "healthy", healthy_state["files"], healthy_state["previous_healthy"], healthy_state["history"]))
+    try:
+        publish_state(ftp, target, CURRENT, state_bytes(target, healthy_state["release"], healthy_state["artifact"],
+                                                  "healthy", healthy_state["files"], healthy_state["previous_healthy"], healthy_state["history"]))
+        publish_state(ftp, target, record_name(expected_failed_release),
+                      state_bytes(target, failed["release"], failed["artifact"], "recovered", failed["files"],
+                                  failed["previous_healthy"], failed["history"] + ["recovered"]))
+    except Exception:
+        try:
+            ftp.cwd(target.root)
+            if OFFLINE not in ftp.list():
+                verified_put(ftp, OFFLINE, b"<html><body>POS recovery review required</body></html>\n")
+        except Exception:
+            pass
+        raise
     return "verified healthy after rollback"
+
+
+def rollback_healthy(ftp, target, recovery_artifact, expected_current_release,
+                     retirement_approval, *, health_check=health,
+                     maintenance_check=verify_maintenance, sleeper=time.sleep,
+                     evidence_sink=None):
+    """Restore the exact previous healthy artifact after a healthy framework upgrade."""
+    ftp.cwd(target.root)
+    names = set(ftp.list())
+    if any(name.startswith(".anise-v2-") and name.endswith((".pending", ".previous")) for name in names):
+        raise RuntimeError("Interrupted release-state publication requires review")
+    current = read_state(ftp, target, CURRENT)
+    healthy_state = read_state(ftp, target, HEALTHY)
+    record = read_state(ftp, target, record_name(expected_current_release))
+    if current != healthy_state or record != current or current["release"] != expected_current_release:
+        if record["phase"] == "recovered" and current == healthy_state:
+            verify_inventory(ftp, target, current["files"],
+                             set(record["files"]) - set(current["files"]))
+            return "already rolled back"
+        raise RuntimeError("Current healthy release differs from rollback source")
+    previous_release = current["previous_healthy"]
+    if not previous_release or record_name(previous_release) not in names:
+        raise RuntimeError("Previous healthy release history is absent")
+    previous = read_state(ftp, target, record_name(previous_release))
+    if previous["phase"] != "healthy":
+        raise RuntimeError("Previous release is not verified healthy")
+    payloads = verify_source_artifact(recovery_artifact, target, previous)
+    removed, approval_digest = validate_approval(retirement_approval, target, current,
+                                                 previous_release, previous["artifact"], previous["files"])
+    plan_file = rollback_plan_name(expected_current_release)
+    plan = plan_bytes(target, current, previous_release, previous["artifact"], previous["files"], removed, approval_digest)
+    planned = plan_file in names
+    if planned:
+        if ftp.get(plan_file) != plan:
+            raise RuntimeError("Rollback plan differs from protected approval and artifacts")
+    else:
+        if OFFLINE in names:
+            raise RuntimeError("Unexplained maintenance marker before rollback")
+        verify_inventory(ftp, target, current["files"])
+        if removed and evidence_sink is not None:
+            evidence_sink(plan)
+        publish_state(ftp, target, plan_file, plan)
+    # A retry may encounter source bytes, target bytes, or an absent file at a
+    # path the plan allowed to be overwritten/retired. Anything else blocks.
+    for name, digest in previous["files"].items():
+        actual = remote_hash_or_none(ftp, target, name)
+        permitted = {digest, current["files"][name]} if name in current["files"] else {digest}
+        if actual is None and (name not in current["files"] or current["files"][name] != digest):
+            continue
+        if actual not in permitted:
+            raise RuntimeError("Rollback source path has unverifiable contents: " + name)
+    for name, digest in removed.items():
+        actual = remote_hash_or_none(ftp, target, name)
+        if actual is not None and actual != digest:
+            raise RuntimeError("Rollback-only file changed: " + name)
+    ftp.cwd(target.root)
+    marker = b"<html><body>POS rollback in progress</body></html>\n"
+    if OFFLINE not in ftp.list():
+        verified_put(ftp, OFFLINE, marker)
+        if target.name == "staging":
+            maintenance_check(target.url, marker)
+    try:
+        sleeper(30 if target.name == "staging" else 15)
+        for name, digest in sorted(previous["files"].items()):
+            if remote_hash_or_none(ftp, target, name) == digest:
+                continue
+            directory_for(ftp, target, name)
+            verified_put(ftp, PurePosixPath(name).name, payloads[name])
+        for name in sorted(removed):
+            if remote_hash_or_none(ftp, target, name) is None:
+                continue
+            directory_for(ftp, target, name)
+            ftp.delete(PurePosixPath(name).name)
+        verify_inventory(ftp, target, previous["files"], removed)
+        ftp.cwd(target.root)
+        ftp.delete(OFFLINE)
+        health_check(target.url)
+        publish_state(ftp, target, HEALTHY, state_bytes(target, previous["release"], previous["artifact"],
+                                                      "healthy", previous["files"], previous["previous_healthy"], previous["history"]))
+        publish_state(ftp, target, CURRENT, state_bytes(target, previous["release"], previous["artifact"],
+                                                      "healthy", previous["files"], previous["previous_healthy"], previous["history"]))
+        rolled_back = state_bytes(target, current["release"], current["artifact"], "recovered", current["files"],
+                                  current["previous_healthy"], current["history"] + ["recovered"])
+        publish_state(ftp, target, record_name(expected_current_release), rolled_back)
+        return "verified healthy after application-only rollback"
+    except Exception:
+        try:
+            ftp.cwd(target.root)
+            if OFFLINE not in ftp.list():
+                verified_put(ftp, OFFLINE, marker)
+        except Exception:
+            pass
+        raise

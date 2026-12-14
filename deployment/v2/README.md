@@ -222,3 +222,35 @@ These timings include curl process startup and network time. Health polling is
 separate; measure the Actions step duration against the FTPS totals to identify
 IIS startup and health delay. No live staging deployment was performed while
 preparing this change.
+
+## Managed-file retirement and exact recovery artifacts
+
+The engine still rejects a package that removes managed files unless an
+independent, release-specific approval names **exactly** those paths and their
+source SHA-256 hashes. The approval also binds environment, current healthy
+release/manifest, and target release/manifest. No package can approve its own
+deletions. The CLI requires both exact packages in a protected persistent
+`V2_STAGING_RECOVERY_STORE_ROOT` or `V2_PRODUCTION_RECOVERY_STORE_ROOT` before
+opening FTPS for a retirement. `python3 -m deployment.v2.recovery_store retain`
+validates and immutably copies packages into that store; the protected
+approval and installation plan are retained by content hash. The engine
+records a matching remote plan, verifies each retired file before deletion,
+and hashes the complete target inventory while offline.
+
+`staging_recover` and production `rollback` now accept a target-only file that
+was never uploaded, while refusing unknown bytes. `staging-rollback` and
+`rollback-healthy` restore an exact previous healthy package after a successful
+release, using a new reverse retirement approval. Failed or uncertain
+transitions leave the offline marker and healthy pointer in a recoverable or
+review-required state. See `dotnet11-managed-file-retirement.md` and the
+fake-FTPS tests for the approval format and failure cases.
+
+The persistent store root must be an independently retained, access-controlled
+filesystem supplied to the protected workflow environment. No external store
+provider or mount has been configured by this branch. Ordinary 90-day Actions
+artifacts and a runner's temporary workspace do not meet this requirement.
+The exact current and previous healthy artifacts must be retained and restore
+tested before enabling retirement on a hosted site. The active staging
+workflow accepts only a protected environment approval; when its store is
+unconfigured, a removal still fails before FTPS. No production workflow was
+activated by this work.
