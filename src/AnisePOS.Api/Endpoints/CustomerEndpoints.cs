@@ -239,7 +239,7 @@ public static class CustomerEndpoints
         }).RequireAuthorization("ManageCustomers");
 
         group.MapPost("/{id:guid}/addresses", async (Guid id, AddressEdit input, AniseDbContext db, ClaimsPrincipal staff,
-            ILogger<CustomerManagement> logger, CancellationToken ct) =>
+            ILogger<CustomerManagement> logger, IServiceScopeFactory scopes, IConfiguration config, ILoggerFactory loggerFactory, CancellationToken ct) =>
         {
             var error = Validate(input);
             if (error is not null) return Results.BadRequest(new { message = error });
@@ -248,15 +248,21 @@ public static class CustomerEndpoints
             if (await DuplicateAddress(db, id, null, input.Line1, input.Line2, input.Postcode, ct))
                 return Results.Conflict(new { message = "This customer already has that address." });
             var address = new CustomerAddress { CustomerId = id, UpdatedAtUtc = DateTimeOffset.UtcNow };
-            Apply(address, input); db.CustomerAddresses.Add(address);
+            Apply(address, input);
+            address.AddressProvenance = input.IndependentlyEntered ? AddressProvenance.TelephoneManual : AddressProvenance.Unknown;
+            db.CustomerAddresses.Add(address);
             try { await db.SaveChangesAsync(ct); }
             catch (DbUpdateException) { return Results.Conflict(new { message = "This address conflicts with an existing saved address." }); }
+            var learning = await PostcodeDirectory.LearnAfterSaveAsync(scopes, AddressText(address), address.AddressProvenance,
+                config, loggerFactory.CreateLogger("PostcodeDirectory"), ct);
             logger.LogInformation("Address {AddressId} created for customer {CustomerId} by staff {StaffId}", address.Id, id, staff.FindFirstValue(ClaimTypes.NameIdentifier));
-            return Results.Created($"/api/customers/{id}/addresses/{address.Id}", new { address.Id, address.UpdatedAtUtc });
+            return Results.Created($"/api/customers/{id}/addresses/{address.Id}", new { address.Id, address.UpdatedAtUtc,
+                streetLearned = learning is DirectoryLearningResult.Inserted or DirectoryLearningResult.Existing });
         });
 
         group.MapPut("/{id:guid}/addresses/{addressId:guid}", async (Guid id, Guid addressId, AddressEdit input,
-            AniseDbContext db, ClaimsPrincipal staff, ILogger<CustomerManagement> logger, CancellationToken ct) =>
+            AniseDbContext db, ClaimsPrincipal staff, ILogger<CustomerManagement> logger,
+            IServiceScopeFactory scopes, IConfiguration config, ILoggerFactory loggerFactory, CancellationToken ct) =>
         {
             var error = Validate(input);
             if (error is not null) return Results.BadRequest(new { message = error });
@@ -265,12 +271,21 @@ public static class CustomerEndpoints
             if (address.UpdatedAtUtc != input.UpdatedAtUtc) return Results.Conflict(new { message = "This address changed. Reload it before saving." });
             if (await DuplicateAddress(db, id, addressId, input.Line1, input.Line2, input.Postcode, ct))
                 return Results.Conflict(new { message = "This customer already has that address." });
+            var addressChanged = AddressKeys.Create(address.Line1, address.Line2, "", address.Postcode) !=
+                AddressKeys.Create(input.Line1, input.Line2, "", input.Postcode);
+            address.AddressProvenance = AddressProvenance.ForCustomerEdit(address.AddressProvenance,
+                addressChanged, input.IndependentlyEntered);
             Apply(address, input); address.UpdatedAtUtc = DateTimeOffset.UtcNow;
             try { await db.SaveChangesAsync(ct); }
             catch (DbUpdateConcurrencyException) { return Results.Conflict(new { message = "This address changed. Reload it before saving." }); }
             catch (DbUpdateException) { return Results.Conflict(new { message = "This address conflicts with an existing saved address." }); }
+            var learning = addressChanged && input.IndependentlyEntered
+                ? await PostcodeDirectory.LearnAfterSaveAsync(scopes, AddressText(address), address.AddressProvenance,
+                    config, loggerFactory.CreateLogger("PostcodeDirectory"), ct)
+                : DirectoryLearningResult.Rejected;
             logger.LogInformation("Address {AddressId} edited for customer {CustomerId} by staff {StaffId}", addressId, id, staff.FindFirstValue(ClaimTypes.NameIdentifier));
-            return Results.Ok(new { address.Id, address.UpdatedAtUtc });
+            return Results.Ok(new { address.Id, address.UpdatedAtUtc,
+                streetLearned = learning is DirectoryLearningResult.Inserted or DirectoryLearningResult.Existing });
         });
 
         group.MapPut("/{id:guid}/addresses/{addressId:guid}/archive", async (Guid id, Guid addressId, bool archived, DateTimeOffset? updatedAtUtc,
@@ -360,6 +375,8 @@ public static class CustomerEndpoints
         address.Postcode = postcode[..^3] + " " + postcode[^3..];
         address.DeliveryInstructions = string.IsNullOrWhiteSpace(input.DeliveryInstructions) ? null : input.DeliveryInstructions.Trim();
     }
+    private static string AddressText(CustomerAddress address) => string.Join('\n',
+        new[] { address.Postcode, address.Line1, address.Line2 }.Where(x => !string.IsNullOrWhiteSpace(x)));
     private static async Task<bool> DuplicateAddress(AniseDbContext db, Guid customerId, Guid? exceptId,
         string? line1, string? line2, string? postcode, CancellationToken ct)
     {
@@ -378,4 +395,5 @@ public static class CustomerEndpoints
 }
 
 public sealed record CustomerEdit(string FirstName, string? LastName, string Phone, string? Email, DateTimeOffset? UpdatedAtUtc);
-public sealed record AddressEdit(string Label, string Line1, string? Line2, string City, string Postcode, string? DeliveryInstructions, DateTimeOffset? UpdatedAtUtc);
+public sealed record AddressEdit(string Label, string Line1, string? Line2, string City, string Postcode,
+    string? DeliveryInstructions, DateTimeOffset? UpdatedAtUtc, bool IndependentlyEntered = false);

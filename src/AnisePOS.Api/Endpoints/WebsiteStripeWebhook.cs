@@ -113,7 +113,8 @@ public static class WebsiteStripeWebhook
                 var association = await new CustomerManagement(db).AssociateAsync(snapshot.CustomerPhone, snapshot.CustomerName,
                     snapshot.OrderType == OrderType.Delivery && snapshot.Postcode is not null && snapshot.AddressLine1 is not null
                         ? string.Join('\n', new[] { snapshot.Postcode, snapshot.AddressLine1, snapshot.AddressLine2 }.Where(x => !string.IsNullOrWhiteSpace(x))) : null,
-                    snapshot.OrderType == OrderType.Delivery, true, ct: ct, websiteGuest: true, email: snapshot.CustomerEmail);
+                    snapshot.OrderType == OrderType.Delivery, true, ct: ct, websiteGuest: true, email: snapshot.CustomerEmail,
+                    addressProvenance: order.AddressProvenance);
                 order.Customer = association.Customer;
                 order.CustomerAddress = association.Address;
                 foreach (var line in snapshot.Lines)

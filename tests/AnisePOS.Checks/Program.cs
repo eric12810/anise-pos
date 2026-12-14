@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Cors.Infrastructure;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata;
 using System.Security.Cryptography;
@@ -86,7 +87,7 @@ using (var model = new AniseDbContext(new DbContextOptionsBuilder<AniseDbContext
         columns.Length != columns.Distinct(StringComparer.OrdinalIgnoreCase).Count() ||
         !columns.Contains("dbo.Orders.Id") ||
         !columns.Contains("dbo.WebsiteCheckouts.ReconciliationError") ||
-        !columns.Contains("dbo.Refunds.Id"))
+        !columns.Contains("dbo.Refunds.Id") || !columns.Contains("dbo.CustomerAddresses.AddressProvenance"))
         throw new Exception("Production EF schema mapping returned missing or malformed column names.");
     Console.WriteLine($"Passed production EF schema mapping for {columns.Length} columns without SQL access.");
     var customer = model.Model.FindEntityType(typeof(Customer))!;
@@ -102,6 +103,16 @@ using (var model = new AniseDbContext(new DbContextOptionsBuilder<AniseDbContext
         throw new Exception("Customer/address model constraints or nullable order relationship failed.");
     var historical = new Order { CustomerName = "Original", CustomerPhone = "07700 900123", DeliveryAddress = "Flat 1", DeliveryInstructions = "Blue door" };
     var saved = new CustomerAddress { Line1 = "Flat 1", DeliveryInstructions = "Old door" };
+    if (saved.AddressProvenance is not null || AddressProvenance.ForStored(saved.AddressProvenance) != AddressProvenance.Unknown ||
+        AddressProvenance.ForStored(AddressProvenance.GooglePlaces) != AddressProvenance.GooglePlaces ||
+        AddressProvenance.ForStored(AddressProvenance.SavedAddress) != AddressProvenance.Unknown ||
+        AddressProvenance.ForStored(AddressProvenance.TelephoneManual) != AddressProvenance.TelephoneManual ||
+        AddressProvenance.CanLearn(AddressProvenance.ForStored(saved.AddressProvenance)) ||
+        AddressProvenance.ForPosOrder(AddressProvenance.TelephoneManual, AddressProvenance.TelephoneManual, true) != AddressProvenance.TelephoneManual ||
+        AddressProvenance.ForPosOrder(AddressProvenance.TelephoneManual, AddressProvenance.GooglePlaces, true) != AddressProvenance.GooglePlaces ||
+        AddressProvenance.ForPosOrder(AddressProvenance.TelephoneManual, null, true) != AddressProvenance.Unknown ||
+        AddressProvenance.ForPosOrder(AddressProvenance.TelephoneManual, null, false) != AddressProvenance.TelephoneManual)
+        throw new Exception("Saved address provenance defaults or source classification failed.");
     historical.CustomerAddress = saved;
     saved.Line1 = "Flat 2";
     saved.DeliveryInstructions = "New door";
@@ -152,6 +163,144 @@ if (new[] { "NW1 7AA", "nw1 7aa", "NW17AA", " NW1 7AA " }.Any(x => PostcodeDirec
     !AddressProvenance.CanLearn(AddressProvenance.WebsiteManual))
     throw new Exception("Postcode directory normalisation and provenance checks failed.");
 Console.WriteLine("Passed postcode directory normalisation and provenance checks.");
+var streetCases = new (string Address, string Street)[]
+{
+    ("NW1 7AA\n12\nBaker Street", "Baker Street"),
+    ("NW1 7AA\n12 Baker Street", "Baker Street"),
+    ("12 Baker Street, NW1 7AA", "Baker Street"), // website retry with blank line 2
+    ("NW1 7AA\nFlat 2, 12 Baker Street", "Baker Street"),
+    ("NW1 7AA\nApartment 4B\n12 Baker Street", "Baker Street"),
+    ("NW1 7AA\nGround Floor\n12 Baker Street", "Baker Street"),
+    ("NW1 7AA\nFlat 2, 2nd Floor, 12 Baker Street", "Baker Street"),
+    ("NW1 7AA\n12A Baker Street", "Baker Street"),
+    ("NW1 7AA\n12A-14B Baker Street", "Baker Street"),
+    ("NW1 7AA\n12–14 Baker Street", "Baker Street"),
+    ("NW1 7AA\n12 to 14 Baker Street", "Baker Street"),
+    ("NW1 7AA\n12/14 Baker Street", "Baker Street"),
+    ("NW1 7AA\nFlat 2\n12 St. Martin's Lane", "St. Martin's Lane"),
+    ("NW1 7AA\n12 King's-Cross Road", "King's-Cross Road"),
+    ("NW1 7AA\n10 1st Avenue", "1st Avenue"),
+    ("NW1 7AA\nFlat 3, Rose House\n10 High Street", "High Street"),
+    ("NW1 7AA\nRose Court\n10 High Street", "High Street"),
+    ("NW1 7AA\nHigh Street\nFlat 3", "High Street"), // reversed lines
+    ("NW1 7AA\nHigh Street\n12", "High Street"),
+    ("NW1 7AA\n10 Piccadilly", "Piccadilly"), // no conventional suffix
+    ("NW1 7AA\n10 The Strand", "The Strand"),
+    ("NW1 7AA\n10\nPiccadilly", "Piccadilly"),
+    ("NW1 7AA\nPiccadilly\n10 Piccadilly", "Piccadilly"),
+    ("NW1 7AA\n10 Piccadilly\nPiccadilly", "Piccadilly"),
+    ("Flat 2, 10 Baker Street, NW1 7AA", "Baker Street"),
+    ("Flat 2, Rose House, 10 Baker Street, NW1 7AA", "Baker Street")
+};
+foreach (var (address, expectedStreet) in streetCases)
+{
+    if (!PostcodeDirectory.TryCandidate(address, out var found, out var reason) ||
+        found.Street != expectedStreet || reason != StreetCandidateRejection.None)
+        throw new Exception($"Street extraction failed for case {Array.IndexOf(streetCases, (address, expectedStreet))}: {reason}.");
+}
+var rejectedStreetCases = new (string Address, StreetCandidateRejection Reason)[]
+{
+    ("BAD POSTCODE\n12 Baker Street", StreetCandidateRejection.InvalidPostcode),
+    ("NW1 7AA\nFlat 2", StreetCandidateRejection.MissingStreetInformation),
+    ("NW1 7AA\n12", StreetCandidateRejection.MissingStreetInformation),
+    ("NW1 7AA\n10 Rose Court", StreetCandidateRejection.AmbiguousAddress),
+    ("NW1 7AA\n10 King's Gardens", StreetCandidateRejection.AmbiguousAddress),
+    ("NW1 7AA\n10 Rose Place", StreetCandidateRejection.AmbiguousAddress),
+    ("NW1 7AA\n10 Baker Street\n14 High Street", StreetCandidateRejection.AmbiguousAddress),
+    ("NW1 7AA\n12 Baker@Street", StreetCandidateRejection.InvalidStreetFormat),
+    ("NW1 7AA\nPiccadilly", StreetCandidateRejection.MissingStreetInformation)
+};
+foreach (var (address, expectedReason) in rejectedStreetCases)
+    if (PostcodeDirectory.TryCandidate(address, out _, out var reason) || reason != expectedReason)
+        throw new Exception($"Street rejection failed for case {Array.IndexOf(rejectedStreetCases, (address, expectedReason))}: {reason}.");
+if (!StreetNameExtractor.TryExtract("12A Baker Street", "Flat 2", out var extracted, out _) ||
+    extracted.Display != "Baker Street" ||
+    PostcodeDirectory.NormalizeStreet("  king’s  cross   ROAD ")?.Key != PostcodeDirectory.NormalizeStreet("King's Cross Road")?.Key ||
+    PostcodeDirectory.TryCandidate("NW1 7AA\nFlat 2\nRose House", out _) ||
+    AddressProvenance.CanLearn(AddressProvenance.GooglePlaces))
+    throw new Exception("Independent street extraction, duplicate normalisation or Google provenance check failed.");
+Console.WriteLine($"Passed {streetCases.Length} street extraction and {rejectedStreetCases.Length} rejection cases.");
+if (AddressProvenance.ForCustomerEdit(null, true, false) != AddressProvenance.Unknown ||
+    AddressProvenance.ForCustomerEdit(AddressProvenance.GooglePlaces, true, false) != AddressProvenance.GooglePlaces ||
+    AddressProvenance.ForCustomerEdit(AddressProvenance.TelephoneManual, true, false) != AddressProvenance.Unknown ||
+    AddressProvenance.ForCustomerEdit(AddressProvenance.GooglePlaces, true, true) != AddressProvenance.TelephoneManual ||
+    AddressProvenance.ForCustomerEdit(AddressProvenance.TelephoneManual, false, false) != AddressProvenance.TelephoneManual ||
+    PostcodeDirectory.IndependentBeforeGoogleCandidate("NW1 7AA\n12 Baker Street", "NW1 7AA\n12\nBaker Street", AddressProvenance.GooglePlaces) != "NW1 7AA\n12\nBaker Street" ||
+    PostcodeDirectory.IndependentBeforeGoogleCandidate("NW1 7AB\n12 Baker Street", "NW1 7AA\n12 Baker Street", AddressProvenance.GooglePlaces) is not null ||
+    PostcodeDirectory.IndependentBeforeGoogleCandidate("NW1 7AA\n12 Other Road", "NW1 7AA\n12 Baker Street", AddressProvenance.GooglePlaces) is not null ||
+    PostcodeDirectory.IndependentBeforeGoogleCandidate("NW1 7AA\n12 Baker Street", "NW1 7AA\n12 Baker Street", AddressProvenance.LocalSuggestion) is not null ||
+    PostcodeDirectory.IndependentBeforeGoogleCandidate("NW1 7AA\n12 Baker Street", "BAD\n12 Baker Street", AddressProvenance.GooglePlaces) is not null)
+    throw new Exception("Customer correction provenance or independent-before-Google validation failed.");
+Console.WriteLine("Passed Customer Management provenance and independent-before-Google validation checks.");
+var streetLogger = new CapturingStreetLogger();
+var streetConfig = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["PostcodeDirectory:Enabled"] = "true" }).Build();
+foreach (var (address, _) in rejectedStreetCases)
+    await PostcodeDirectory.LearnAfterOrderAsync(null!, address, AddressProvenance.TelephoneManual, streetConfig, streetLogger);
+await PostcodeDirectory.LearnAfterOrderAsync(null!, "NW1 7AA\n12 Baker Street", AddressProvenance.GooglePlaces, streetConfig, streetLogger);
+if (!streetLogger.Reasons.SequenceEqual(rejectedStreetCases.Select(x => x.Reason).Append(StreetCandidateRejection.IneligibleAddressProvenance)) ||
+    streetLogger.Messages.Any(message => message.Contains("Baker", StringComparison.OrdinalIgnoreCase) || message.Contains("NW1", StringComparison.OrdinalIgnoreCase)))
+    throw new Exception("Street rejection logs lacked structured reasons or contained address details.");
+Console.WriteLine("Passed structured street rejection logging and Google provenance checks.");
+var historicalStreetRecords = new[]
+{
+    new HistoricalStreetRecord("NW1 7AA\n12 Baker Street", AddressProvenance.TelephoneManual, "POS telephone"),
+    new HistoricalStreetRecord("NW1 7AA\n14 Baker Street", AddressProvenance.TelephoneManual, "POS telephone"),
+    new HistoricalStreetRecord("18 Baker Street, NW1 7AA", AddressProvenance.WebsiteManual, "Website cash"),
+    new HistoricalStreetRecord("NW1 7AA\n12 River Road", AddressProvenance.WebsiteManual, "Website Stripe"),
+    new HistoricalStreetRecord("NW1 7AA\n12\nMill Lane", AddressProvenance.TelephoneManual, "Saved address"),
+    new HistoricalStreetRecord("NW1 7AA\n12 High Street", AddressProvenance.TelephoneManual, "POS telephone"),
+    new HistoricalStreetRecord("NW1 7AA\n12 West Road", AddressProvenance.TelephoneManual, "POS telephone"),
+    new HistoricalStreetRecord("NW1 7AA\n12 Old Road", AddressProvenance.TelephoneManual, "POS telephone"),
+    new HistoricalStreetRecord("NW1 7AA\n12 Unknown Way", null, "POS telephone"),
+    new HistoricalStreetRecord("NW1 7AA\n12 Google Road", AddressProvenance.GooglePlaces, "Saved address"),
+    new HistoricalStreetRecord("NW1 7AA\n12 Local Road", AddressProvenance.LocalSuggestion, "Saved address"),
+    new HistoricalStreetRecord("NW1 7AA\n12 Failed Road", AddressProvenance.WebsiteManual, "Website Stripe", PaymentValid: false),
+    new HistoricalStreetRecord("NW1 7AA\n12 Cancelled Road", AddressProvenance.WebsiteManual, "Website cash", ValidOrder: false),
+    new HistoricalStreetRecord("NW1 7AA\n12 Collection Road", AddressProvenance.WebsiteManual, "Website cash", IsDelivery: false),
+    new HistoricalStreetRecord("BAD\n12 Invalid Road", AddressProvenance.TelephoneManual, "POS telephone"),
+    new HistoricalStreetRecord("NW1 7AA\n12 Rose Court", AddressProvenance.TelephoneManual, "POS telephone"),
+    new HistoricalStreetRecord("NW1 7AA\n12 Legacy Road", AddressProvenance.Unknown, "Website cash"),
+    new HistoricalStreetRecord("NW1 7AA\n12 Legacy Street", null, "Website Stripe")
+};
+var existingStreets = new[]
+{
+    new PostcodeStreet { Postcode = "NW1 7AA", NormalizedPostcode = "NW17AA", StreetName = "High Street", NormalizedStreetName = "HIGH STREET" },
+    new PostcodeStreet { Postcode = "NW1 7AA", NormalizedPostcode = "NW17AA", StreetName = "West Road", NormalizedStreetName = "WEST ROAD", IsSuppressed = true },
+    new PostcodeStreet { Postcode = "NW1 7AA", NormalizedPostcode = "NW17AA", StreetName = "New Road", NormalizedStreetName = "NEW ROAD", DataSource = "ManualVerified" }
+};
+var correction = new PostcodeStreetAudit { Action = "Edit", PreviousValue = "NW1 7AA | Old Road | active", NewValue = "NW1 7AA | New Road | active" };
+if (!PostcodeDirectory.WasManuallyCorrected("NW1 7AA", "OLD ROAD", [(correction.PreviousValue, correction.NewValue)]) ||
+    PostcodeDirectory.WasManuallyCorrected("NW1 7AA", "NEW ROAD", [(correction.PreviousValue, correction.NewValue)]) ||
+    PostcodeDirectory.WasManuallyCorrected("NW1 7AB", "OLD ROAD", [(correction.PreviousValue, correction.NewValue)]) ||
+    PostcodeDirectory.WasManuallyCorrected("NW1 7AA", "OLD ROAD", [("NW1 7AA | Old Road | active", "NW1 7AA | Old Road | suppressed")]))
+    throw new Exception("Automatic learning did not respect management street corrections.");
+var recovery = HistoricalStreetRecovery.Analyze(historicalStreetRecords, existingStreets, [correction]);
+if (HistoricalStreetRecovery.VerifiedCheckoutAddress("{\"OrderType\":1,\"DeliveryAddress\":\"NW1 7AA\\n12 River Road\",\"addressProvenance\":\"WebsiteManual\"}") != "NW1 7AA\n12 River Road" ||
+    HistoricalStreetRecovery.VerifiedCheckoutAddress("{\"OrderType\":1,\"DeliveryAddress\":\"NW1 7AA\\n12 River Road\"}") is not null ||
+    HistoricalStreetRecovery.VerifiedCheckoutAddress("{\"OrderType\":0,\"DeliveryAddress\":\"NW1 7AA\\n12 River Road\",\"addressProvenance\":\"WebsiteManual\"}") is not null)
+    throw new Exception("Stripe snapshot provenance validation failed.");
+if (recovery.TotalExamined != 18 || recovery.EligibleRecords != 8 || recovery.UniqueCombinations != 6 ||
+    recovery.NewCombinations != 3 || recovery.ExistingMatches != 1 || recovery.SuppressedCombinations != 1 ||
+    recovery.CorrectedCombinations != 1 || recovery.UnknownProvenance != 3 || recovery.InvalidOrAmbiguous != 2 ||
+    recovery.Candidates.Single(x => x.StreetName == "Baker Street").SupportingRecords != 3 ||
+    recovery.Candidates.Single(x => x.StreetName == "Old Road").Status != "Corrected" ||
+    recovery.Candidates.Any(x => x.StreetName.Contains("Google", StringComparison.Ordinal)))
+    throw new Exception("Historical recovery eligibility, deduplication or management safeguards failed.");
+Console.WriteLine("Passed historical recovery preview eligibility, deduplication and correction safeguards.");
+var failedSaveLogger = new CapturingStreetLogger();
+if (await PostcodeDirectory.LearnAfterSaveAsync(null!, "NW1 7AA\n12 Baker Street", AddressProvenance.GooglePlaces,
+        streetConfig, failedSaveLogger) != DirectoryLearningResult.Rejected ||
+    await PostcodeDirectory.LearnAfterSaveAsync(null!, "NW1 7AA\n12 Baker Street", AddressProvenance.TelephoneManual,
+        streetConfig, failedSaveLogger) != DirectoryLearningResult.Failed ||
+    !failedSaveLogger.Reasons.SequenceEqual(new[] { StreetCandidateRejection.IneligibleAddressProvenance,
+        StreetCandidateRejection.DatabaseLearningFailure }))
+    throw new Exception("Save-address learning did not isolate ineligible sources or database failures.");
+if (await PostcodeDirectory.LearnIndependentBeforeGoogleAsync(null!, "NW1 7AA\n12 Baker Street",
+        "NW1 7AA\n12 Other Road", AddressProvenance.GooglePlaces, streetConfig, failedSaveLogger) != DirectoryLearningResult.Rejected ||
+    await PostcodeDirectory.LearnIndependentBeforeGoogleAsync(null!, "NW1 7AA\n12 Baker Street",
+        "NW1 7AA\n12 Baker Street", AddressProvenance.GooglePlaces, streetConfig, failedSaveLogger) != DirectoryLearningResult.Failed)
+    throw new Exception("Google-assisted learning did not reject mismatches or isolate post-commit failures.");
+Console.WriteLine("Passed Save-address provenance and learning-failure isolation checks.");
 var day2 = day1.AddDays(1);
 var confirmedPayment = ReportEndpoints.IsConfirmedPayment.Compile();
 if (confirmedPayment(new Payment { Status = PaymentStatus.Pending, PaidAtUtc = day1, Amount = 99m }) ||
@@ -607,4 +756,21 @@ sealed class TestPushHandler : HttpMessageHandler
         WasSent = request.Headers.Authorization is not null && body.Length > 0 && request.Headers.Contains("TTL");
         return new HttpResponseMessage(System.Net.HttpStatusCode.Created);
     }
+}
+
+sealed class CapturingStreetLogger : ILogger
+{
+    public List<StreetCandidateRejection> Reasons { get; } = [];
+    public List<string> Messages { get; } = [];
+    public IDisposable BeginScope<TState>(TState state) where TState : notnull => new EmptyScope();
+    public bool IsEnabled(LogLevel logLevel) => true;
+    public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+        Func<TState, Exception?, string> formatter)
+    {
+        Messages.Add(formatter(state, exception));
+        if (state is IEnumerable<KeyValuePair<string, object?>> values &&
+            values.FirstOrDefault(x => x.Key == "Reason").Value is StreetCandidateRejection reason)
+            Reasons.Add(reason);
+    }
+    private sealed class EmptyScope : IDisposable { public void Dispose() { } }
 }
