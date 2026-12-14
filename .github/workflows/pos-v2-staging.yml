@@ -10,8 +10,11 @@ on:
         options: [deploy, recover, rollback-healthy]
         default: deploy
         required: true
-      healthy_run_id:
-        description: Recovery only — successful V2 run holding the last healthy artifact
+      healthy_release:
+        description: Recovery only — exact last healthy source commit SHA
+        type: string
+      healthy_manifest:
+        description: Recovery only — exact last healthy manifest SHA-256
         type: string
       failed_release:
         description: Recovery only — failed release commit SHA
@@ -73,11 +76,10 @@ jobs:
         with: {ref: '${{ github.sha }}', persist-credentials: false}
       - uses: actions/download-artifact@v4
         with: {name: 'anise-pos-v2-${{ github.sha }}', path: artifacts/staging}
-      - name: Retain exact target in protected recovery store when configured
-        if: vars.V2_STAGING_RECOVERY_STORE_ROOT != ''
-        run: python3 -m deployment.v2.recovery_store retain --environment staging --release '${{ github.sha }}' --package artifacts/staging
+      - name: Retain and verify exact target in private immutable GitHub Release
+        run: python3 -m deployment.v2.github_recovery_store retain --environment staging --release '${{ github.sha }}' --package artifacts/staging
         env:
-          V2_STAGING_RECOVERY_STORE_ROOT: '${{ vars.V2_STAGING_RECOVERY_STORE_ROOT }}'
+          V2_RECOVERY_WRITE_TOKEN: '${{ secrets.V2_RECOVERY_WRITE_TOKEN }}'
       - name: Install exact artifact and verify application health
         run: |
           python3 -c 'import os,pathlib; v=os.environ.get("V2_STAGING_RETIREMENT_APPROVAL", ""); pathlib.Path("retirement-approval.json").write_text(v) if v else None'
@@ -94,7 +96,9 @@ jobs:
           V2_STAGING_FTPS_ROOT: /stageposftp/wwwroot
           V2_STAGING_SITE_URL: https://pos-staging.loveanise.co.uk
           V2_STAGING_DATABASE: anisedb
-          V2_STAGING_RECOVERY_STORE_ROOT: '${{ vars.V2_STAGING_RECOVERY_STORE_ROOT }}'
+          V2_RECOVERY_STORE_PROVIDER: github
+          V2_RECOVERY_READ_TOKEN: '${{ secrets.V2_RECOVERY_READ_TOKEN }}'
+          V2_RECOVERY_WRITE_TOKEN: '${{ secrets.V2_RECOVERY_WRITE_TOKEN }}'
           V2_STAGING_RETIREMENT_APPROVAL: '${{ secrets.V2_STAGING_RETIREMENT_APPROVAL }}'
   recover:
     name: Recover last healthy staging artifact
@@ -105,22 +109,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {ref: '${{ github.sha }}', persist-credentials: false}
-      - name: Resolve exact successful V2 staging artifact
-        id: resolve
-        run: python3 -m deployment.v2.resolve
-        env:
-          GITHUB_TOKEN: '${{ secrets.GITHUB_TOKEN }}'
-          STAGING_RUN_ID: '${{ inputs.healthy_run_id }}'
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: '${{ secrets.GITHUB_TOKEN }}'
-          run-id: '${{ inputs.healthy_run_id }}'
-          name: '${{ steps.resolve.outputs.artifact_name }}'
-          path: artifacts/staging
       - name: Restore exact healthy artifact and verify application health
-        run: python3 -m deployment.v2.cli staging-recover --environment staging --release '${{ inputs.failed_release }}'
+        run: python3 -m deployment.v2.cli staging-recover --environment staging --release "$FAILED_RELEASE" --recovery-release "$HEALTHY_RELEASE" --recovery-hash "$HEALTHY_MANIFEST"
         env:
+          FAILED_RELEASE: '${{ inputs.failed_release }}'
+          HEALTHY_RELEASE: '${{ inputs.healthy_release }}'
+          HEALTHY_MANIFEST: '${{ inputs.healthy_manifest }}'
           V2_ACTIVATED: 'yes'
+          V2_RECOVERY_STORE_PROVIDER: github
+          V2_RECOVERY_READ_TOKEN: '${{ secrets.V2_RECOVERY_READ_TOKEN }}'
           V2_STAGING_FTPS_HOST: '${{ secrets.STAGING_FTPS_HOST }}'
           V2_STAGING_FTPS_USER: stageposftp
           V2_STAGING_FTPS_PASSWORD: '${{ secrets.STAGING_FTPS_PASSWORD }}'
@@ -140,12 +137,15 @@ jobs:
       - name: Restore exact retained previous package
         run: |
           python3 -c 'import os,pathlib; pathlib.Path("retirement-approval.json").write_text(os.environ["V2_STAGING_RETIREMENT_APPROVAL"])'
-          python3 -m deployment.v2.cli staging-rollback --environment staging --release '${{ inputs.current_release }}' --retirement-approval retirement-approval.json
+          python3 -m deployment.v2.cli staging-rollback --environment staging --release "$CURRENT_RELEASE" --retirement-approval retirement-approval.json
         env:
+          CURRENT_RELEASE: '${{ inputs.current_release }}'
           V2_ACTIVATED: 'yes'
           V2_STAGING_RECOVERY_APPROVAL: RECOVER POS STAGING
           V2_STAGING_RETIREMENT_APPROVAL: '${{ secrets.V2_STAGING_RETIREMENT_APPROVAL }}'
-          V2_STAGING_RECOVERY_STORE_ROOT: '${{ vars.V2_STAGING_RECOVERY_STORE_ROOT }}'
+          V2_RECOVERY_STORE_PROVIDER: github
+          V2_RECOVERY_READ_TOKEN: '${{ secrets.V2_RECOVERY_READ_TOKEN }}'
+          V2_RECOVERY_WRITE_TOKEN: '${{ secrets.V2_RECOVERY_WRITE_TOKEN }}'
           V2_STAGING_FTPS_HOST: '${{ secrets.STAGING_FTPS_HOST }}'
           V2_STAGING_FTPS_USER: stageposftp
           V2_STAGING_FTPS_PASSWORD: '${{ secrets.STAGING_FTPS_PASSWORD }}'

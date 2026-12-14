@@ -8,7 +8,8 @@ on:
         type: choice
         options: [failed, healthy]
       failed_release: {description: 'Exact failed release commit SHA', required: true, type: string}
-      backup_run_id: {description: 'Failed recovery only — run containing verified pre-release archive', required: false, type: string}
+      healthy_release: {description: 'Failed recovery only — exact last healthy commit SHA', required: false, type: string}
+      healthy_manifest: {description: 'Failed recovery only — exact last healthy manifest SHA-256', required: false, type: string}
       approval: {description: 'Type ROLLBACK POS PRODUCTION', required: true, type: string}
 permissions: {contents: read, actions: read}
 concurrency: {group: anise-pos-production, cancel-in-progress: false}
@@ -21,19 +22,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
-      - uses: actions/download-artifact@v4
-        if: inputs.operation == 'failed'
-        with:
-          github-token: '${{ secrets.GITHUB_TOKEN }}'
-          run-id: '${{ inputs.backup_run_id }}'
-          name: pos-v2-production-before-${{ inputs.backup_run_id }}
-          path: recovery
       - name: Restore exact last healthy application and verify health
         if: inputs.operation == 'failed'
-        run: python3 -m deployment.v2.cli rollback --environment production --release '${{ inputs.failed_release }}' --archive recovery/production-before.zip
+        run: python3 -m deployment.v2.cli rollback --environment production --release "$FAILED_RELEASE" --recovery-release "$HEALTHY_RELEASE" --recovery-hash "$HEALTHY_MANIFEST"
         env:
+          FAILED_RELEASE: '${{ inputs.failed_release }}'
+          HEALTHY_RELEASE: '${{ inputs.healthy_release }}'
+          HEALTHY_MANIFEST: '${{ inputs.healthy_manifest }}'
           V2_ACTIVATED: '${{ vars.V2_ACTIVATED }}'
           V2_ROLLBACK_APPROVAL: '${{ inputs.approval }}'
+          V2_RECOVERY_STORE_PROVIDER: github
+          V2_RECOVERY_READ_TOKEN: '${{ secrets.V2_RECOVERY_READ_TOKEN }}'
           V2_PRODUCTION_FTPS_HOST: '${{ secrets.LIVE_FTPS_HOST }}'
           V2_PRODUCTION_FTPS_USER: liveposftp
           V2_PRODUCTION_FTPS_PASSWORD: '${{ secrets.LIVE_FTPS_PASSWORD }}'
@@ -44,12 +43,15 @@ jobs:
         if: inputs.operation == 'healthy'
         run: |
           python3 -c 'import os,pathlib; pathlib.Path("retirement-approval.json").write_text(os.environ["V2_PRODUCTION_RETIREMENT_APPROVAL"])'
-          python3 -m deployment.v2.cli rollback-healthy --environment production --release '${{ inputs.failed_release }}' --retirement-approval retirement-approval.json
+          python3 -m deployment.v2.cli rollback-healthy --environment production --release "$CURRENT_RELEASE" --retirement-approval retirement-approval.json
         env:
+          CURRENT_RELEASE: '${{ inputs.failed_release }}'
           V2_ACTIVATED: '${{ vars.V2_ACTIVATED }}'
           V2_ROLLBACK_APPROVAL: '${{ inputs.approval }}'
           V2_PRODUCTION_RETIREMENT_APPROVAL: '${{ secrets.V2_PRODUCTION_RETIREMENT_APPROVAL }}'
-          V2_PRODUCTION_RECOVERY_STORE_ROOT: '${{ vars.V2_PRODUCTION_RECOVERY_STORE_ROOT }}'
+          V2_RECOVERY_STORE_PROVIDER: github
+          V2_RECOVERY_READ_TOKEN: '${{ secrets.V2_RECOVERY_READ_TOKEN }}'
+          V2_RECOVERY_WRITE_TOKEN: '${{ secrets.V2_RECOVERY_WRITE_TOKEN }}'
           V2_PRODUCTION_FTPS_HOST: '${{ secrets.LIVE_FTPS_HOST }}'
           V2_PRODUCTION_FTPS_USER: liveposftp
           V2_PRODUCTION_FTPS_PASSWORD: '${{ secrets.LIVE_FTPS_PASSWORD }}'

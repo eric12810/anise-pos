@@ -1,0 +1,54 @@
+name: POS .NET 9 Recovery Preservation
+
+on:
+  push:
+    branches: ['upgrade/dotnet-11']
+
+permissions: {contents: read, actions: read}
+concurrency: {group: anise-pos-net9-recovery-preservation, cancel-in-progress: false}
+
+jobs:
+  preserve:
+    if: github.ref == 'refs/heads/upgrade/dotnet-11' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: '${{ github.sha }}', persist-credentials: false}
+      - name: Resolve original successful staging run
+        id: source
+        run: python3 -m deployment.v2.resolve
+        env:
+          GITHUB_TOKEN: '${{ secrets.GITHUB_TOKEN }}'
+          STAGING_RUN_ID: '49343586308'
+      - name: Require exact original source commit
+        run: test "$SOURCE_RELEASE" = '75dc1158425287f9a7fb56a7bc1d88b2cee497d6'
+        env:
+          SOURCE_RELEASE: '${{ steps.source.outputs.release }}'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: '${{ secrets.GITHUB_TOKEN }}'
+          run-id: '49343586308'
+          name: '${{ steps.source.outputs.artifact_name }}'
+          path: recovery/source
+      - name: Verify and retain exact source in private immutable Release
+        run: >-
+          python3 -m deployment.v2.github_recovery_store retain
+          --environment staging
+          --release "$SOURCE_RELEASE"
+          --manifest 'affe698460392126ab76b43ee77b61825cbc49be76afc0850462f7d6c3cf87ec'
+          --package recovery/source
+        env:
+          SOURCE_RELEASE: '${{ steps.source.outputs.release }}'
+          V2_RECOVERY_WRITE_TOKEN: '${{ secrets.V2_RECOVERY_WRITE_TOKEN }}'
+      - name: Download and independently verify the private Release
+        run: >-
+          python3 -m deployment.v2.github_recovery_store resolve
+          --environment staging
+          --release "$SOURCE_RELEASE"
+          --manifest 'affe698460392126ab76b43ee77b61825cbc49be76afc0850462f7d6c3cf87ec'
+          --destination recovery/verified
+        env:
+          SOURCE_RELEASE: '${{ steps.source.outputs.release }}'
+          V2_RECOVERY_READ_TOKEN: '${{ secrets.V2_RECOVERY_READ_TOKEN }}'
