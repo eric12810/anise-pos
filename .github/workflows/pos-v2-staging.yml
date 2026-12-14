@@ -10,6 +10,21 @@ on:
         options: [deploy, recover, rollback-healthy]
         default: deploy
         required: true
+      target_release:
+        description: Deploy only — exact prepared staging commit SHA
+        type: string
+      target_manifest:
+        description: Deploy only — exact prepared manifest SHA-256
+        type: string
+      preparation_run_id:
+        description: Deploy only — successful preparation run ID
+        type: string
+      source_release:
+        description: Deploy only — expected healthy hosted source commit SHA
+        type: string
+      source_manifest:
+        description: Deploy only — expected healthy hosted source manifest SHA-256
+        type: string
       healthy_release:
         description: Recovery only — exact last healthy source commit SHA
         type: string
@@ -26,7 +41,7 @@ permissions: {contents: read, actions: read}
 concurrency: {group: anise-pos-staging, cancel-in-progress: false}
 jobs:
   build:
-    if: github.ref == 'refs/heads/staging' && (github.event_name == 'push' || inputs.operation == 'deploy')
+    if: github.ref == 'refs/heads/staging' && github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -54,7 +69,7 @@ jobs:
       - run: python3 -m deployment.v2.prepare artifacts/staging
       - run: python3 -m deployment.v2.cli package --environment staging --artifact artifacts/staging
         env:
-          V2_STAGING_FTPS_HOST: '${{ secrets.STAGING_FTPS_HOST }}'
+          V2_STAGING_FTPS_HOST: offline.invalid
           V2_STAGING_FTPS_USER: stageposftp
           V2_STAGING_FTPS_ROOT: /stageposftp/wwwroot
           V2_STAGING_SITE_URL: https://pos-staging.loveanise.co.uk
@@ -65,28 +80,99 @@ jobs:
           path: artifacts/staging
           if-no-files-found: error
           retention-days: 90
-  deploy:
-    name: Deploy and verify staging
+  retain:
+    name: Retain and verify staging package
     needs: build
+    if: github.ref == 'refs/heads/staging' && github.event_name == 'push'
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 35
     environment: staging
     steps:
       - uses: actions/checkout@v4
         with: {ref: '${{ github.sha }}', persist-credentials: false}
       - uses: actions/download-artifact@v4
         with: {name: 'anise-pos-v2-${{ github.sha }}', path: artifacts/staging}
-      - name: Retain and verify exact target in private immutable GitHub Release
+      - name: Retain exact package in private immutable Release
         run: python3 -m deployment.v2.github_recovery_store retain --environment staging --release '${{ github.sha }}' --package artifacts/staging
         env:
           V2_RECOVERY_WRITE_TOKEN: '${{ secrets.V2_RECOVERY_WRITE_TOKEN }}'
+      - name: Independently download and verify retained package
+        run: |
+          MANIFEST=$(python3 -c 'from deployment.v2.model import package; print(package("artifacts/staging")[1])')
+          python3 -m deployment.v2.github_recovery_store resolve --environment staging --release '${{ github.sha }}' --manifest "$MANIFEST" --destination verified-package
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from deployment.v2.model import package
+          from deployment.v2.github_recovery_store import tag_name
+          files, manifest = package('artifacts/staging')
+          verified, verified_manifest = package('verified-package')
+          if (files, manifest) != (verified, verified_manifest):
+              raise RuntimeError('Retained package differs from preparation artifact')
+          size = sum(p.stat().st_size for p in Path('artifacts/staging').rglob('*') if p.is_file())
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+              summary.write(f'## Prepared staging package (no installation)\n\nCommit: `{os.environ["GITHUB_SHA"]}`\n\nManifest SHA-256: `{manifest}`\n\nManaged files: {len(files)}\n\nPackage bytes: {size}\n\nPreparation run ID: `{os.environ["GITHUB_RUN_ID"]}`\n\nImmutable recovery Release: `{tag_name("staging", os.environ["GITHUB_SHA"], manifest)}`\n\nPackage integrity: verified by independent download and checksum comparison.\n\nSource comparison and retirement approval proposal: unavailable until the actual hosted healthy source identity is verified.\n')
+          PY
+        env:
+          V2_RECOVERY_READ_TOKEN: '${{ secrets.V2_RECOVERY_READ_TOKEN }}'
+  deploy:
+    name: Deploy and verify staging
+    if: github.ref == 'refs/heads/staging' && github.event_name == 'workflow_dispatch' && inputs.operation == 'deploy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: '${{ github.sha }}'}
+      - name: Verify exact staging commit and preparation run
+        run: |
+          git fetch --no-tags --depth=1 origin staging
+          test -n "$SOURCE_RELEASE"
+          test -n "$SOURCE_MANIFEST"
+          test -n "$TARGET_MANIFEST"
+          test "$TARGET_RELEASE" = "$(git rev-parse HEAD)"
+          test "$TARGET_RELEASE" = "$(git rev-parse origin/staging)"
+          python3 -m deployment.v2.resolve
+        env:
+          TARGET_RELEASE: '${{ inputs.target_release }}'
+          TARGET_MANIFEST: '${{ inputs.target_manifest }}'
+          SOURCE_RELEASE: '${{ inputs.source_release }}'
+          SOURCE_MANIFEST: '${{ inputs.source_manifest }}'
+          STAGING_TARGET_RELEASE: '${{ inputs.target_release }}'
+          STAGING_RUN_ID: '${{ inputs.preparation_run_id }}'
+          STAGING_RESOLVE_MODE: prepared
+          GITHUB_TOKEN: '${{ github.token }}'
+      - name: Download exact immutable package and verify manifest
+        run: python3 -m deployment.v2.github_recovery_store resolve --environment staging --release "$TARGET_RELEASE" --manifest "$TARGET_MANIFEST" --destination artifacts/staging
+        env:
+          TARGET_RELEASE: '${{ inputs.target_release }}'
+          TARGET_MANIFEST: '${{ inputs.target_manifest }}'
+          V2_RECOVERY_READ_TOKEN: '${{ secrets.V2_RECOVERY_READ_TOKEN }}'
+      - uses: actions/download-artifact@v4
+        with:
+          name: anise-pos-v2-${{ inputs.target_release }}
+          run-id: '${{ inputs.preparation_run_id }}'
+          github-token: '${{ github.token }}'
+          path: prepared-package
+      - name: Match retained package to preparation artifact
+        run: |
+          python3 - <<'PY'
+          import os
+          from deployment.v2.model import package
+          prepared = package('prepared-package')
+          retained = package('artifacts/staging')
+          if prepared != retained or retained[1] != os.environ['TARGET_MANIFEST']:
+              raise RuntimeError('Retained package differs from reviewed preparation')
+          PY
+        env:
+          TARGET_MANIFEST: '${{ inputs.target_manifest }}'
       - name: Install exact artifact and verify application health
         run: |
           python3 -c 'import os,pathlib; v=os.environ.get("V2_STAGING_RETIREMENT_APPROVAL", ""); pathlib.Path("retirement-approval.json").write_text(v) if v else None'
           if test -s retirement-approval.json; then
-            python3 -m deployment.v2.cli staging-deploy --environment staging --release '${{ github.sha }}' --retirement-approval retirement-approval.json
+            python3 -m deployment.v2.cli staging-deploy --environment staging --release "$TARGET_RELEASE" --artifact artifacts/staging --expected-source-release "$SOURCE_RELEASE" --expected-source-manifest "$SOURCE_MANIFEST" --retirement-approval retirement-approval.json
           else
-            python3 -m deployment.v2.cli staging-deploy --environment staging --release '${{ github.sha }}'
+            python3 -m deployment.v2.cli staging-deploy --environment staging --release "$TARGET_RELEASE" --artifact artifacts/staging --expected-source-release "$SOURCE_RELEASE" --expected-source-manifest "$SOURCE_MANIFEST"
           fi
         env: &staging_env
           V2_ACTIVATED: 'yes'
@@ -100,6 +186,15 @@ jobs:
           V2_RECOVERY_READ_TOKEN: '${{ secrets.V2_RECOVERY_READ_TOKEN }}'
           V2_RECOVERY_WRITE_TOKEN: '${{ secrets.V2_RECOVERY_WRITE_TOKEN }}'
           V2_STAGING_RETIREMENT_APPROVAL: '${{ secrets.V2_STAGING_RETIREMENT_APPROVAL }}'
+          TARGET_RELEASE: '${{ inputs.target_release }}'
+          SOURCE_RELEASE: '${{ inputs.source_release }}'
+          SOURCE_MANIFEST: '${{ inputs.source_manifest }}'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: anise-pos-v2-${{ github.sha }}
+          path: artifacts/staging
+          if-no-files-found: error
+          retention-days: 90
   recover:
     name: Recover last healthy staging artifact
     if: github.ref == 'refs/heads/staging' && github.event_name == 'workflow_dispatch' && inputs.operation == 'recover'

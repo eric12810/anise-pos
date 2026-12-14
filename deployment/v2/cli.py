@@ -82,6 +82,8 @@ def main(argv=None):
     parser.add_argument("--recovery-artifact", default="")
     parser.add_argument("--recovery-release", default="")
     parser.add_argument("--recovery-hash", default="")
+    parser.add_argument("--expected-source-release", default="")
+    parser.add_argument("--expected-source-manifest", default="")
     args = parser.parse_args(argv)
     if (bool(args.recovery_release) != bool(args.recovery_hash)
             or (args.archive and args.recovery_release)):
@@ -155,6 +157,10 @@ def main(argv=None):
         # Every newly healthy release must already have its own durable bytes.
         # This check precedes construction of the FTPS transport.
         github_recovery_path(args.environment, args.release, digest)
+    if args.command == "staging-deploy" and (args.expected_source_release or args.expected_source_manifest):
+        if not args.expected_source_release or not args.expected_source_manifest:
+            raise ValueError("Both exact source identifiers are required")
+        github_recovery_path("staging", args.expected_source_release, args.expected_source_manifest)
     if args.command == "seed":
         if os.environ.get("V2_SEED_APPROVAL") != "SEED POS V2 BASELINE" or len(args.release) != 40:
             raise ValueError("Reviewed baseline approval and exact commit SHA required")
@@ -177,6 +183,8 @@ def main(argv=None):
         try:
             print(staging_deploy(ftp, target, args.artifact, args.release,
                                  retirement_approval=approval, recovery_artifact=retained,
+                                 expected_source_release=args.expected_source_release or None,
+                                 expected_source_artifact=args.expected_source_manifest or None,
                                  evidence_sink=protected_plan_sink(args.environment, approval) if approval else None))
         finally:
             print(ftp.timing_summary(), flush=True)

@@ -31,15 +31,28 @@ tested and explicitly accepted.
 
 ## V2 workflow
 
-1. **Staging** builds, tests and packages one commit. It removes generated
-   `web.config`, hashes all remaining files, retains the exact artifact, verifies
-   the existing managed application archive, installs via the shared engine,
-   verifies that IIS serves the exact `app_offline.htm` body, waits another 30
+1. **Staging preparation** runs on a push to `staging`. It builds, tests and
+   packages the exact commit, removes generated `web.config`, hashes all
+   remaining files, uploads a temporary Actions artifact, retains the exact
+   package in a private immutable GitHub Release, and independently downloads
+   and verifies it. The summary records the full commit, manifest SHA-256,
+   managed file count, package size, run ID, Release tag and integrity result.
+   It makes no FTPS or database connection and does not install the package.
+2. **Staging deployment** is a separate manual `deploy` dispatch on `staging`.
+   Supply the full prepared target commit and manifest SHA-256, successful
+   preparation run ID, and expected hosted healthy source commit and manifest.
+   The dispatch must target the same staging commit as the prepared package.
+   The job verifies the successful preparation run, compares its Actions
+   artifact to the independently downloaded immutable Release, and verifies
+   the exact source recovery package. The protected staging environment supplies
+   any separately reviewed, release-specific retirement approval. The engine
+   checks the actual hosted healthy source, then verifies that IIS serves the
+   exact `app_offline.htm` body, waits another 30
    seconds before replacing files, then retries `/health` for up to about five
    minutes. `/health` must report both application and database OK. Only then is
    the release marked healthy. A failed install leaves `app_offline.htm` and the
    last healthy pointer intact.
-2. **Production** resolves a successful V2 staging run and its unexpired exact
+3. **Production** resolves a successful V2 staging deployment run and its unexpired exact
    artifact. A protected environment approval gates the job. The read-only SQL
    probe checks the connected database and mapped schema without starting the
    API. Fresh protected evidence must identify the effective IIS site/config,
@@ -47,7 +60,7 @@ tested and explicitly accepted.
    and two distinct retained/restorable application and SQL backups. The engine
    verifies and archives all current managed files before uploading. No SQL is
    changed. No release is called healthy before the retried health response.
-3. **Rollback** requires protected production approval, exact failed release
+4. **Rollback** requires protected production approval, exact failed release
    SHA, and the pre-release application archive. It verifies the archive against
    the last healthy server pointer, verifies failed-release-only files before
    removing them, restores only managed application files, and checks health.
@@ -74,6 +87,29 @@ State publication uses a verified `.pending` upload and same-directory Winserve
 rename. Leftover `.pending`, `.previous` or `app_offline.htm` blocks another
 normal deployment for recovery review. GitHub artifacts alone are not treated
 as installed or healthy release history.
+
+Before any installation plan or offline marker, staging and production compare
+the healthy and target manifests. Every newly managed path must be absent in
+the corresponding remote directory listing, even if an unmanaged file there
+has identical bytes. Case-insensitive source/target changes, remote file and
+directory collisions, Windows device names and ambiguous 8.3 aliases fail
+closed. Listing errors stop deployment. New paths are checked again just
+before upload. Healthy rollback applies the same check when restoring
+previously retired files; recovery and rollback verify target-only hashes
+again before deletion. No remote directory tree is scanned or unmanaged file
+adopted. Resolve collisions outside the deployment before retrying.
+
+Identify a prepared package by its successful preparation run summary and
+full `anise-pos-v2-<commit>` artifact name. Copy its exact commit, manifest and
+run ID into the manual dispatch; separately verify the actual hosted healthy
+source identity and immutable recovery Release. If retirement is needed,
+review and supply the source/target bound approval JSON through the protected
+staging environment. A proposal in a summary is review evidence, never
+authorisation. Source comparison remains provisional until the hosted source
+identity is verified. The production resolver requires the successful
+`Deploy and verify staging` job and its exact artifact in the same run;
+preparation alone cannot qualify for promotion. Previously verified deployment
+runs remain eligible while their exact artifact is available.
 
 ## Staging IIS shutdown and transfer retries
 

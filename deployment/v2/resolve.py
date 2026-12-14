@@ -20,10 +20,18 @@ def main():
     run = get("/actions/runs/" + run_id)
     workflow = get("/actions/workflows/" + str(run.get("workflow_id")))
     jobs = get("/actions/runs/" + run_id + "/jobs?per_page=100").get("jobs", [])
+    prepared = os.environ.get("STAGING_RESOLVE_MODE") == "prepared"
+    if prepared:
+        expected = os.environ["STAGING_TARGET_RELEASE"]
+        if (len(expected) != 40 or run.get("head_sha") != expected or run.get("event") != "push"
+                or not any(j.get("name") == "Retain and verify staging package"
+                           and j.get("conclusion") == "success" for j in jobs)):
+            raise ValueError("Run is not verified preparation for requested commit")
     if (run.get("repository", {}).get("full_name") != repo or run.get("head_branch") != "staging"
             or run.get("status") != "completed" or run.get("conclusion") != "success"
             or workflow.get("path") != ".github/workflows/pos-v2-staging.yml"
-            or not any(j.get("name") == "Deploy and verify staging" and j.get("conclusion") == "success" for j in jobs)):
+            or (not prepared and not any(j.get("name") == "Deploy and verify staging"
+                                          and j.get("conclusion") == "success" for j in jobs))):
         raise ValueError("Run is not a verified V2 staging deployment")
     sha = run.get("head_sha", "")
     name = "anise-pos-v2-" + sha
