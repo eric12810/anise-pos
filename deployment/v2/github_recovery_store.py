@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlparse
@@ -37,7 +38,9 @@ class _SafeRedirects(HTTPRedirectHandler):
         if destination.scheme != "https" or not (destination.hostname == "github.com"
                 or destination.hostname == "api.github.com"
                 or destination.hostname == "release-assets.githubusercontent.com"
-                or destination.hostname == "objects.githubusercontent.com"):
+                or destination.hostname == "objects.githubusercontent.com"
+                or re.fullmatch(r"productionresults[a-z0-9-]+\.blob\.core\.windows\.net",
+                                destination.hostname or "")):
             raise GitHubStoreError("unsafe asset redirect")
         redirected = super().redirect_request(request, fp, code, msg, headers, newurl)
         if redirected is not None and destination.hostname != urlparse(request.full_url).hostname:
@@ -91,21 +94,32 @@ def _json(raw):
         raise GitHubStoreError("invalid release metadata") from error
 
 
-def _assets(source, environment, release):
+def _assets(source, environment, release, original_archive=None):
     files, manifest = package(source)
     metadata = {"version": 1, "environment": environment, "source_repository": SOURCE_REPOSITORY,
                 "source_commit": release, "manifest_sha256": manifest,
                 "release_tag": tag_name(environment, release, manifest)}
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
-        archive.write(Path(source) / "release-manifest.sha256", "release-manifest.sha256")
-        for name in sorted(files):
-            archive.write(Path(source) / name, name)
-    assets = {"application.zip": buffer.getvalue(),
+    if original_archive is None:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+            archive.write(Path(source) / "release-manifest.sha256", "release-manifest.sha256")
+            for name in sorted(files):
+                archive.write(Path(source) / name, name)
+        archive_bytes = buffer.getvalue()
+    else:
+        archive_bytes = Path(original_archive).read_bytes()
+        if len(archive_bytes) > MAX_ASSET:
+            raise GitHubStoreError("source archive exceeds size limit")
+    assets = {"application.zip": archive_bytes,
               "manifest.json": _json_bytes({"version": 1, "files": files, "manifest_sha256": manifest}),
               "release-metadata.json": _json_bytes(metadata)}
     assets["checksums.sha256"] = ("".join(sha256(assets[name]).hexdigest() + "  " + name + "\n"
                                            for name in ASSETS[:-1])).encode()
+    if original_archive is not None:
+        with tempfile.TemporaryDirectory() as temporary:
+            extracted = _unpack(assets, Path(temporary) / "package", environment, release, manifest)
+            if package(extracted)[0] != files:
+                raise GitHubStoreError("original archive differs from reviewed package")
     return assets, files, manifest
 
 
@@ -213,8 +227,8 @@ class GitHubRecoveryStore:
             raise GitHubStoreError("release identity or immutability mismatch")
         return _unpack(self._download_assets(item), destination, environment, release, manifest)
 
-    def retain(self, source, environment, release):
-        expected, _, manifest = _assets(source, environment, release)
+    def retain(self, source, environment, release, original_archive=None):
+        expected, _, manifest = _assets(source, environment, release, original_archive)
         tag = tag_name(environment, release, manifest)
         repo = self._repo()
         existing = self._release(tag)
@@ -307,20 +321,44 @@ class GitHubRecoveryStore:
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=("retain", "resolve"))
-    parser.add_argument("--environment", choices=("staging", "production"), required=True)
-    parser.add_argument("--release", required=True)
+    parser.add_argument("operation", choices=("retain", "resolve", "download-actions-source"))
+    parser.add_argument("--environment", choices=("staging", "production"))
+    parser.add_argument("--release", default="")
     parser.add_argument("--manifest", default="")
     parser.add_argument("--package", default="artifacts/staging")
     parser.add_argument("--destination", default="recovery/package")
+    parser.add_argument("--archive", default="")
+    parser.add_argument("--archive-sha256", default="")
+    parser.add_argument("--artifact-id", default="")
     args = parser.parse_args(argv)
+    if args.operation == "download-actions-source":
+        if not args.artifact_id.isdigit() or not SHA.fullmatch(args.archive_sha256):
+            raise ValueError("Exact Actions artifact ID and archive checksum required")
+        _, raw = GitHubHTTP().request(
+            "GET", "https://api.github.com/repos/" + SOURCE_REPOSITORY
+            + "/actions/artifacts/" + args.artifact_id + "/zip",
+            os.environ.get("GITHUB_TOKEN"))
+        if sha256(raw).hexdigest() != args.archive_sha256:
+            raise GitHubStoreError("original Actions archive checksum mismatch")
+        destination = Path(args.destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(raw)
+        print("Verified original Actions archive:", args.artifact_id, args.archive_sha256)
+        return
+    if not args.environment or not args.release:
+        raise ValueError("Recovery environment and full release required")
     token = os.environ.get("V2_RECOVERY_WRITE_TOKEN" if args.operation == "retain" else "V2_RECOVERY_READ_TOKEN")
     store = GitHubRecoveryStore(token)
     if args.operation == "retain":
         _, manifest = package(args.package)
         if args.manifest and args.manifest != manifest:
             raise ValueError("Recovery package manifest differs from requested checksum")
-        print("Verified immutable recovery release:", store.retain(args.package, args.environment, args.release))
+        if bool(args.archive) != bool(args.archive_sha256):
+            raise ValueError("Original archive and checksum must be supplied together")
+        if args.archive and sha256(Path(args.archive).read_bytes()).hexdigest() != args.archive_sha256:
+            raise GitHubStoreError("original archive checksum mismatch")
+        print("Verified immutable recovery release:", store.retain(args.package, args.environment, args.release,
+                                                                     args.archive or None))
     else:
         if not args.manifest:
             raise ValueError("Exact recovery manifest required")

@@ -13,7 +13,9 @@ Each package Release tag is
 production identities are distinct. The original POS commit is recorded in
 `release-metadata.json`; the recovery repository tag itself points to that
 repository's documentation commit. `application.zip` contains the exact V2
-managed package and checksum manifest. `manifest.json` records every managed
+managed package and checksum manifest. For the retained .NET 9 staging source,
+it is the original Actions archive byte for byte, with its SHA-256 checked
+before upload. `manifest.json` records every managed
 path and hash. `checksums.sha256` covers the other three assets. GitHub's own
 asset digest is checked when present.
 
@@ -64,7 +66,7 @@ The migration branch's preservation workflow resolves the original successful
 staging run `49343586308`, requires source commit
 `75dc1158425287f9a7fb56a7bc1d88b2cee497d6`, requires manifest
 `affe698460392126ab76b43ee77b61825cbc49be76afc0850462f7d6c3cf87ec`,
-uploads that exact Actions artifact to a **staging** Release, and downloads it
+uploads that exact Actions archive to a **staging** Release, and downloads it
 again. This is storage only: no Winserve, FTPS, health endpoint or database
 connection. Its protected staging read/write credentials must be provisioned
 before it can pass. The GitHub Release remains a candidate recovery artifact

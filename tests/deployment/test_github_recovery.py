@@ -127,6 +127,20 @@ class GitHubRecoveryTests(unittest.TestCase):
         self.assertEqual(len(self.fake.releases[tag]["assets"]), 4)
         self.assertTrue(self.fake.releases[tag]["immutable"])
 
+    def test_original_actions_archive_bytes_are_preserved_exactly(self):
+        original = Path(self.temp.name) / "original.zip"
+        with zipfile.ZipFile(original, "w", zipfile.ZIP_DEFLATED) as archive:
+            for path in sorted(self.source.rglob("*")):
+                if path.is_file():
+                    archive.write(path, path.relative_to(self.source).as_posix())
+        tag = self.writer.retain(self.source, "staging", OLD, original)
+        asset = next(x for x in self.fake.releases[tag]["assets"] if x["name"] == "application.zip")
+        self.assertEqual(self.fake.asset_data[asset["id"]], original.read_bytes())
+        self.assertEqual(model.package(self.resolve()), model.package(self.source))
+        original.write_bytes(b"wrong archive")
+        with self.assertRaises((github.GitHubStoreError, ValueError)):
+            self.writer.retain(self.source, "staging", OLD, original)
+
     def test_identical_existing_release_is_read_and_never_replaced(self):
         self.retained()
         before = len([x for x in self.fake.calls if x[0] == "POST"])
@@ -200,6 +214,9 @@ class GitHubRecoveryTests(unittest.TestCase):
         redirected = github._SafeRedirects().redirect_request(
             request, None, 302, "Found", {}, "https://release-assets.githubusercontent.com/test")
         self.assertNotIn("Authorization", redirected.headers)
+        actions_redirect = github._SafeRedirects().redirect_request(
+            request, None, 302, "Found", {}, "https://productionresultssa8.blob.core.windows.net/test")
+        self.assertNotIn("Authorization", actions_redirect.headers)
         with self.assertRaises(github.GitHubStoreError):
             github._SafeRedirects().redirect_request(request, None, 302, "Found", {}, "https://example.org/test")
 

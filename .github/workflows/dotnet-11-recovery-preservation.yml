@@ -32,6 +32,14 @@ jobs:
           run-id: '49343586308'
           name: '${{ steps.source.outputs.artifact_name }}'
           path: recovery/source
+      - name: Preserve original Actions archive bytes
+        run: >-
+          python3 -m deployment.v2.github_recovery_store download-actions-source
+          --artifact-id 16788015020
+          --archive-sha256 'fd473a7808bf3958537ca6a0bf36ae752c1752e6392c278e75d2aae4684643ec'
+          --destination recovery/source.zip
+        env:
+          GITHUB_TOKEN: '${{ secrets.GITHUB_TOKEN }}'
       - name: Verify and retain exact source in private immutable Release
         run: >-
           python3 -m deployment.v2.github_recovery_store retain
@@ -39,6 +47,8 @@ jobs:
           --release "$SOURCE_RELEASE"
           --manifest 'affe698460392126ab76b43ee77b61825cbc49be76afc0850462f7d6c3cf87ec'
           --package recovery/source
+          --archive recovery/source.zip
+          --archive-sha256 'fd473a7808bf3958537ca6a0bf36ae752c1752e6392c278e75d2aae4684643ec'
         env:
           SOURCE_RELEASE: '${{ steps.source.outputs.release }}'
           V2_RECOVERY_WRITE_TOKEN: '${{ secrets.V2_RECOVERY_WRITE_TOKEN }}'
