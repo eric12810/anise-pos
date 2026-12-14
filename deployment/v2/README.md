@@ -245,12 +245,11 @@ transitions leave the offline marker and healthy pointer in a recoverable or
 review-required state. See `dotnet11-managed-file-retirement.md` and the
 fake-FTPS tests for the approval format and failure cases.
 
-The persistent store root must be an independently retained, access-controlled
-filesystem supplied to the protected workflow environment. No external store
-provider or mount has been configured by this branch. Ordinary 90-day Actions
-artifacts and a runner's temporary workspace do not meet this requirement.
-The exact current and previous healthy artifacts must be retained and restore
-tested before enabling retirement on a hosted site. The active staging
-workflow accepts only a protected environment approval; when its store is
-unconfigured, a removal still fails before FTPS. No production workflow was
-activated by this work.
+Phase 6C adds the private, immutable GitHub Release provider while keeping the
+local persistent store for offline and emergency use. See
+`github-recovery-storage.md` for its release format, protected credentials,
+workflow gates and remaining live verification. Ordinary 90-day Actions
+artifacts and a runner's temporary workspace are not the long-term recovery
+store. The exact current and previous healthy artifacts must be retained and
+restore-tested before enabling retirement on a hosted site. No production
+workflow was activated by this work.

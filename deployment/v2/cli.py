@@ -3,11 +3,13 @@ import argparse
 import os
 from pathlib import Path
 import sys
+import tempfile
 
 from .engine import backup_current, deploy, rollback, rollback_healthy, seed, disposable_ftps_probe, staging_deploy, staging_recover
 from .model import Target, package, strict_json
 from .preflight import validate_evidence
 from .recovery_store import resolve as resolve_recovery_artifact, retain_evidence
+from .github_recovery_store import GitHubRecoveryStore
 from .transport import CurlFTPS
 
 
@@ -20,27 +22,51 @@ def target_from_env(name):
 
 def protected_recovery_path(environment, approval, *, previous=False):
     """Require an exact package in a separately provisioned persistent store."""
-    root = os.environ.get("V2_" + environment.upper() + "_RECOVERY_STORE_ROOT")
-    if not root:
-        raise ValueError("Protected persistent recovery store is not configured")
     data = strict_json(approval)
     side = "target" if previous else "source"
     if data.get("environment") != environment:
         raise ValueError("Retirement approval environment differs")
+    if os.environ.get("V2_RECOVERY_STORE_PROVIDER") == "github":
+        paths = {}
+        for name in ("source", "target"):
+            paths[name] = github_recovery_path(environment, data[name + "_release"],
+                                                data[name + "_artifact_sha256"])
+        return paths[side]
+    root = os.environ.get("V2_" + environment.upper() + "_RECOVERY_STORE_ROOT")
+    if not root:
+        raise ValueError("Protected persistent recovery store is not configured")
     for name in ("source", "target"):
         resolve_recovery_artifact(root, environment, data[name + "_release"],
                                   data[name + "_artifact_sha256"])
-    retain_evidence(root, environment, data["target_release"], data["target_artifact_sha256"],
-                    "approval", approval.encode())
     return resolve_recovery_artifact(root, environment, data[side + "_release"],
                                      data[side + "_artifact_sha256"])
 
 
+def github_recovery_path(environment, release, manifest):
+    """Download and verify against a separately supplied release/manifest identity."""
+    if os.environ.get("V2_RECOVERY_STORE_PROVIDER") != "github":
+        raise ValueError("GitHub recovery storage is not configured")
+    location = Path(tempfile.mkdtemp(prefix="anise-v2-github-recovery-")) / "package"
+    GitHubRecoveryStore(os.environ.get("V2_RECOVERY_READ_TOKEN")).resolve(
+        environment, release, manifest, location)
+    return location
+
+
 def protected_plan_sink(environment, approval):
     data = strict_json(approval)
+    if os.environ.get("V2_RECOVERY_STORE_PROVIDER") == "github":
+        def retain_protected(plan):
+            store = GitHubRecoveryStore(os.environ.get("V2_RECOVERY_WRITE_TOKEN"))
+            store.retain_evidence(environment, data["target_release"], "approval", approval.encode())
+            store.retain_evidence(environment, data["target_release"], "plan", plan)
+        return retain_protected
     root = os.environ["V2_" + environment.upper() + "_RECOVERY_STORE_ROOT"]
-    return lambda plan: retain_evidence(root, environment, data["target_release"],
-                                        data["target_artifact_sha256"], "plan", plan)
+    def retain_local(plan):
+        retain_evidence(root, environment, data["target_release"], data["target_artifact_sha256"],
+                        "approval", approval.encode())
+        retain_evidence(root, environment, data["target_release"], data["target_artifact_sha256"],
+                        "plan", plan)
+    return retain_local
 
 
 def main(argv=None):
@@ -54,14 +80,23 @@ def main(argv=None):
     parser.add_argument("--db-probe", default="")
     parser.add_argument("--retirement-approval", default="")
     parser.add_argument("--recovery-artifact", default="")
+    parser.add_argument("--recovery-release", default="")
+    parser.add_argument("--recovery-hash", default="")
     args = parser.parse_args(argv)
+    if (bool(args.recovery_release) != bool(args.recovery_hash)
+            or (args.archive and args.recovery_release)):
+        raise ValueError("Recovery source must be specified unambiguously")
+    if (args.command == "staging-recover" and os.environ.get("V2_RECOVERY_STORE_PROVIDER") == "github"
+            and not args.recovery_release):
+        raise ValueError("Exact durable staging recovery identity required")
     target = target_from_env(args.environment)
     target.validate()
     if args.command in {"rollback", "rollback-healthy"}:
         if not os.environ.get("V2_ACTIVATED") == "yes" or args.environment != "production" or os.environ.get("V2_ROLLBACK_APPROVAL") != "ROLLBACK POS PRODUCTION":
             raise ValueError("Protected production rollback approval required")
-        if len(args.release) != 40 or (args.command == "rollback" and not args.archive):
-            raise ValueError("Exact failed release and recovery archive required")
+        if len(args.release) != 40 or (args.command == "rollback" and not args.archive
+                                      and not (args.recovery_release and args.recovery_hash)):
+            raise ValueError("Exact failed release and recovery artifact required")
         ftp = CurlFTPS(target, os.environ.get("V2_PRODUCTION_FTPS_PASSWORD", ""))
         if args.command == "rollback-healthy":
             if not args.retirement_approval:
@@ -71,7 +106,9 @@ def main(argv=None):
             print(rollback_healthy(ftp, target, retained, args.release, approval,
                                    evidence_sink=protected_plan_sink(args.environment, approval)))
         else:
-            print(rollback(ftp, target, args.archive, args.release))
+            source = (github_recovery_path(args.environment, args.recovery_release, args.recovery_hash)
+                      if args.recovery_release and args.recovery_hash else args.archive)
+            print(rollback(ftp, target, source, args.release))
         return
     if args.command == "ftps-probe":
         if args.environment != "staging" or os.environ.get("V2_FTPS_PROBE_APPROVAL") != "PROBE STAGING FTPS":
@@ -93,6 +130,8 @@ def main(argv=None):
         return
     if args.command in {"staging-deploy", "staging-recover", "staging-rollback"} and args.environment != "staging":
         raise ValueError("Staging operation requires staging target")
+    if args.command == "staging-recover" and args.recovery_release and args.recovery_hash:
+        args.artifact = str(github_recovery_path(args.environment, args.recovery_release, args.recovery_hash))
     files, digest = package(args.artifact)
     if args.command == "package":
         print("Validated package:", len(files), "files; manifest SHA-256", digest)
@@ -112,6 +151,10 @@ def main(argv=None):
     staging_seed = args.command == "seed" and args.environment == "staging"
     if not staging_seed and os.environ.get("V2_ACTIVATED") != "yes":
         raise ValueError("V2 is dormant until explicit workflow activation")
+    if args.command in {"deploy", "staging-deploy"} and os.environ.get("V2_RECOVERY_STORE_PROVIDER") == "github":
+        # Every newly healthy release must already have its own durable bytes.
+        # This check precedes construction of the FTPS transport.
+        github_recovery_path(args.environment, args.release, digest)
     if args.command == "seed":
         if os.environ.get("V2_SEED_APPROVAL") != "SEED POS V2 BASELINE" or len(args.release) != 40:
             raise ValueError("Reviewed baseline approval and exact commit SHA required")

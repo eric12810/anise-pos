@@ -528,18 +528,21 @@ def rollback(ftp, target, archive, expected_failed_release, *, health_check=heal
         return "already recovered"
     if failed["phase"] not in {"uploaded", "installed", "failed"} or failed["previous_healthy"] != healthy_state["release"]:
         raise RuntimeError("Failed release does not point to the last verified healthy release")
-    with zipfile.ZipFile(archive) as source:
-        archive_state = parse_state(source.read("release-state.json"), target)
-        if archive_state != healthy_state:
-            raise RuntimeError("Recovery archive differs from last verified healthy release")
-        payloads = {}
-        if set(source.namelist()) != {"release-state.json"} | {"files/" + x for x in healthy_state["files"]}:
-            raise RuntimeError("Recovery archive contains missing or unexpected files")
-        for name, digest in healthy_state["files"].items():
-            data = source.read("files/" + name)
-            if sha256(data).hexdigest() != digest:
-                raise RuntimeError("Recovery archive checksum mismatch")
-            payloads[name] = data
+    if Path(archive).is_dir():
+        payloads = verify_source_artifact(archive, target, healthy_state)
+    else:
+        with zipfile.ZipFile(archive) as source:
+            archive_state = parse_state(source.read("release-state.json"), target)
+            if archive_state != healthy_state:
+                raise RuntimeError("Recovery archive differs from last verified healthy release")
+            payloads = {}
+            if set(source.namelist()) != {"release-state.json"} | {"files/" + x for x in healthy_state["files"]}:
+                raise RuntimeError("Recovery archive contains missing or unexpected files")
+            for name, digest in healthy_state["files"].items():
+                data = source.read("files/" + name)
+                if sha256(data).hexdigest() != digest:
+                    raise RuntimeError("Recovery archive checksum mismatch")
+                payloads[name] = data
     added = sorted(set(failed["files"]) - set(healthy_state["files"]))
     for name, digest in healthy_state["files"].items():
         actual = remote_hash_or_none(ftp, target, name)
