@@ -1,0 +1,76 @@
+name: POS .NET 11 Migration Validation
+
+on:
+  push:
+    branches: ['upgrade/dotnet-11']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: anise-pos-dotnet-11-validation
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.ref == 'refs/heads/upgrade/dotnet-11' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Check out exact migration commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      # Phase 2 establishes the current .NET 9 baseline.
+      # Change this SDK together with the project targets in Phase 3.
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      - name: SDK information
+        run: dotnet --info
+      - name: Restore solution
+        run: dotnet restore AnisePOS.sln
+      - name: Build Release solution
+        run: dotnet build AnisePOS.sln --configuration Release --no-restore
+      - name: Run application checks
+        run: dotnet run --project tests/AnisePOS.Checks --configuration Release --no-build
+      - name: Build DbProbe without running it
+        run: dotnet build deployment/v2/DbProbe/DbProbe.csproj --configuration Release
+      - name: JavaScript checks
+        run: node --test tests/*.test.mjs
+      - name: Offline deployment safeguard tests
+        run: python3 -m unittest discover -s tests/deployment -v
+      - name: Offline SQL migration checks
+        run: python3 scripts/check-migrations.py
+      - name: Publish API locally on runner
+        run: >-
+          dotnet publish src/AnisePOS.Api/AnisePOS.Api.csproj
+          --configuration Release --no-restore --no-self-contained
+          -p:UseAppHost=false --output artifacts/staging
+      - name: Ensure Brotli CLI available
+        run: |
+          if ! command -v brotli >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y brotli
+          fi
+      - name: Generate web assets
+        run: python3 scripts/build-web-assets.py artifacts/staging/wwwroot
+      - name: Review local publish package
+        run: python3 scripts/review-staging-package.py
+      - name: Prepare V2 package locally
+        run: python3 -m deployment.v2.prepare artifacts/staging
+      - name: Capture baseline file inventory
+        run: |
+          mkdir -p artifacts/migration-validation
+          find artifacts/staging -type f -printf '%P\n' | LC_ALL=C sort > artifacts/migration-validation/package-files.txt
+          cp artifacts/staging-manifest.sha256 artifacts/migration-validation/review-manifest.sha256
+          dotnet --info > artifacts/migration-validation/dotnet-info.txt
+      # Evidence only: no deployable package or deployment secrets.
+      - name: Retain migration validation evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: anise-pos-dotnet-migration-evidence-${{ github.sha }}
+          path: artifacts/migration-validation
+          if-no-files-found: error
+          retention-days: 90
