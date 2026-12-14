@@ -88,11 +88,12 @@ is serving maintenance content; it does not prove that the process has exited
 or released every DLL. The separate 30-second grace period always follows
 confirmation before the first changed file is uploaded.
 
-Staging verified uploads make at most five attempts. The four retry waits are
+Verified uploads in both environments make at most five attempts. The four retry waits are
 5, 10, 20 and 30 seconds. Only the existing eligible FTPS-operation and
 download-hash-verification failures are retried; every successful upload is
-still downloaded and hashed. Production keeps its single attempt, existing
-shutdown behavior and health window. Staging and staging recovery allow 30
+still downloaded and hashed. Production logs the name of each changed file
+before upload and keeps its existing shutdown behavior and health window.
+Staging and staging recovery allow 30
 application-health attempts at ten-second intervals after removing the marker.
 The health endpoint must still confirm both application and database health.
 

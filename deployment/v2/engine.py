@@ -25,7 +25,7 @@ def read_state(ftp, target, name):
 
 
 def verified_put(ftp, name, content):
-    attempts = 5 if ftp.target.name == "staging" else 1
+    attempts = 5
     retry_delays = (5, 10, 20, 30)
     for attempt in range(attempts):
         try:
@@ -231,6 +231,8 @@ def deploy(ftp, target, root, release, *, health_check=health, sleeper=time.slee
     # No implicit removal: a removed DLL may still be loaded by IIS.
     if set(current["files"]) - set(files):
         raise RuntimeError("Artifact removes managed files; explicit compatibility review required")
+    changed = {name: digest for name, digest in files.items() if current["files"].get(name) != digest}
+    print(f"PRODUCTION: {len(files)} managed, {len(changed)} changed, {len(files)-len(changed)} unchanged", flush=True)
     for name, digest in current["files"].items():
         if sha256(ftp.get(name)).hexdigest() != digest:
             raise RuntimeError("Live managed file changed since healthy baseline: " + name)
@@ -239,7 +241,8 @@ def deploy(ftp, target, root, release, *, health_check=health, sleeper=time.slee
     verified_put(ftp, OFFLINE, marker)
     try:
         sleeper(15)
-        install_files(ftp, target, root, files, current["files"])
+        install_files(ftp, target, root, changed,
+                      progress=lambda name: print("PRODUCTION installing:", name, flush=True))
         uploaded = state_bytes(target, release, artifact, "uploaded", files, current["release"])
         transitions.append("uploaded")
         publish_state(ftp, target, record_name(release), uploaded)
