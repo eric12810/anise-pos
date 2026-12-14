@@ -1,0 +1,98 @@
+name: POS Phase 7A Read-only Staging Verification
+on:
+  push:
+    branches: ['upgrade/dotnet-11']
+    paths: ['.github/workflows/dotnet-11-hosted-verification.yml']
+permissions: {contents: read}
+concurrency: {group: anise-pos-staging, cancel-in-progress: false}
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/upgrade/dotnet-11' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '8bff1a4f3e824f8cfc532eb86f54f44cdace2261'
+          persist-credentials: false
+      - name: Retrieve verified immutable staging source
+        run: >-
+          python3 -m deployment.v2.github_recovery_store resolve
+          --environment staging
+          --release 75dc1158425287f9a7fb56a7bc1d88b2cee497d6
+          --manifest affe698460392126ab76b43ee77b61825cbc49be76afc0850462f7d6c3cf87ec
+          --destination recovery/source
+        env:
+          V2_RECOVERY_READ_TOKEN: '${{ secrets.V2_RECOVERY_READ_TOKEN }}'
+      - name: Verify actual hosted bytes using read-only TLS FTPS
+        env:
+          STAGING_HOST: '${{ secrets.STAGING_FTPS_HOST }}'
+          STAGING_PASSWORD: '${{ secrets.STAGING_FTPS_PASSWORD }}'
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from urllib.request import urlopen
+          from deployment.v2.model import Target, package
+          from deployment.v2.transport import CurlFTPS
+          from deployment.v2.engine import inspect, CURRENT, HEALTHY, record_name
+
+          release = '75dc1158425287f9a7fb56a7bc1d88b2cee497d6'
+          manifest = 'affe698460392126ab76b43ee77b61825cbc49be76afc0850462f7d6c3cf87ec'
+          class ReadOnlyFTPS(CurlFTPS):
+              def _run(self, path, *, listing=False, upload=None, commands=()):
+                  if upload is not None or commands:
+                      raise RuntimeError('Remote writes prohibited')
+                  return super()._run(path, listing=listing)
+              def put(self, *args): raise RuntimeError('Remote writes prohibited')
+              def mkdir(self, *args): raise RuntimeError('Remote writes prohibited')
+              def rename(self, *args): raise RuntimeError('Remote writes prohibited')
+              def delete(self, *args): raise RuntimeError('Remote writes prohibited')
+
+          checked = matched = 0
+          try:
+              files, digest = package('recovery/source')
+              if digest != manifest or len(files) != 164:
+                  raise RuntimeError('Unexpected recovery package')
+              target = Target('staging', os.environ['STAGING_HOST'], 'stageposftp',
+                              '/stageposftp/wwwroot', 'https://pos-staging.loveanise.co.uk', 'anisedb')
+              ftp = ReadOnlyFTPS(target, os.environ['STAGING_PASSWORD'])
+              before = inspect(ftp, target)
+              if before['release'] != release or before['artifact'] != manifest or before['files'] != files:
+                  raise RuntimeError('Hosted identity mismatch')
+              names_before = set(ftp.list())
+              state_before = [ftp.get(n) for n in (CURRENT, HEALTHY, record_name(release))]
+              for name, expected in sorted(files.items()):
+                  try:
+                      ftp.cwd(target.root)
+                      actual = hashlib.sha256(ftp.get(name)).hexdigest()
+                      checked += 1
+                      if actual == expected:
+                          matched += 1
+                      else:
+                          print('Managed checksum mismatch:', name, flush=True)
+                  except Exception as error:
+                      print('Managed file could not be verified:', name, type(error).__name__, flush=True)
+              after = inspect(ftp, target)
+              names_after = set(ftp.list())
+              state_after = [ftp.get(n) for n in (CURRENT, HEALTHY, record_name(release))]
+              stable = before == after and state_before == state_after and names_before == names_after
+              with urlopen(target.url + '/health', timeout=20) as response:
+                  health = json.load(response)
+                  healthy = response.status == 200 and health.get('status') == 'ok' and health.get('database') == 'ok'
+              print('Hosted files downloaded:', checked, '/ 164')
+              print('Hosted hashes matched:', matched, '/ 164')
+              print('Hosted release state unchanged:', stable)
+              print('Public application and database health:', healthy)
+              print('FTPS uploads:', ftp.stats['upload'][0], 'FTPS commands:', ftp.stats['command'][0])
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
+                  summary.write(f'## Read-only Phase 7A verification\n\nRelease: `{release}`\n\nManifest: `{manifest}`\n\nDownloaded: {checked}/164\n\nMatched: {matched}/164\n\nRelease state unchanged: {stable}\n\nPublic health: {healthy}\n')
+              if not stable or not healthy or checked != 164 or matched != 164:
+                  raise RuntimeError('Verification incomplete')
+          except Exception as error:
+              print('Read-only verification stopped:', type(error).__name__)
+              print('Downloaded:', checked, 'Matched:', matched)
+              raise SystemExit(1)
+          PY
